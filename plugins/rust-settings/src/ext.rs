@@ -359,6 +359,16 @@ pub struct App {
     pub uninstall: String,
     pub date: String, // "YYYYMMDD", empty when the program did not say
     pub kb: u32,
+    pub publisher: String,
+}
+
+/// Set when an uninstaller this window started has ended: the Apps page reads the programs again.
+pub static APPS_STALE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when `filter` (any case) is part of the program's name or publisher; an empty filter matches every program.
+pub fn matches(a: &App, filter: &str) -> bool {
+    let f = filter.trim().to_lowercase();
+    f.is_empty() || a.name.to_lowercase().contains(&f) || a.publisher.to_lowercase().contains(&f)
 }
 
 /// The programs of the classic list (HKLM 64/32-bit and HKCU), by name; components and updates are left out.
@@ -375,7 +385,7 @@ pub fn programs() -> Vec<App> {
                 continue;
             }
             if !out.iter().any(|a| a.name == name) {
-                out.push(App { date: sys::string(root, &key, "InstallDate").unwrap_or_default(), kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0), version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), name, uninstall: cmd });
+                out.push(App { date: sys::string(root, &key, "InstallDate").unwrap_or_default(), kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0), version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), publisher: sys::string_long(root, &key, "Publisher").unwrap_or_default(), name, uninstall: cmd });
             }
         }
     }
@@ -383,8 +393,9 @@ pub fn programs() -> Vec<App> {
     out
 }
 
-/// Starts a program's own uninstaller (the command line it registered, as Windows' own list does).
-pub fn uninstall(cmd: &str) -> bool {
+/// Starts a program's own uninstaller (the command line it registered, as Windows' own list does). When it ends,
+/// `APPS_STALE` is set and `done` runs (on a thread), so the list drops the program that is gone.
+pub fn uninstall(cmd: &str, done: fn()) -> bool {
     use windows_sys::Win32::System::Threading::*;
     unsafe {
         let mut si: STARTUPINFOW = std::mem::zeroed();
@@ -395,7 +406,13 @@ pub fn uninstall(cmd: &str) -> bool {
             return false;
         }
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        let process = pi.hProcess as isize; // a handle is not Send; its value is
+        std::thread::spawn(move || {
+            WaitForSingleObject(process as HANDLE, INFINITE);
+            CloseHandle(process as HANDLE);
+            APPS_STALE.store(true, std::sync::atomic::Ordering::Relaxed);
+            done();
+        });
         true
     }
 }

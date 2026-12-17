@@ -123,6 +123,12 @@ pub(super) fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
         sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
         return Some(rows);
     }
+    if network::is_net_view(dir) { // computers or a server's shares: asked in the background, never read from the disk here
+        let icon = network::icon(dir);
+        let mut rows: Vec<Row> = network::rows(dir).into_iter().map(|(name, folder)| Row { name, dir: folder, size: 0, time: 0, icon, thumb: -1, hdr: false }).collect();
+        sort_rows(&mut rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+        return Some(rows);
+    }
     if !desk() {
         if let Some((arc, inner)) = zipx::split_zip(dir) { // inside a .zip: its entries are the rows
             let mut rows: Vec<Row> = zipx::list_dir(&arc, &inner).ok()?.into_iter().map(|i| Row { name: i.name, dir: i.dir, size: i.size, time: zipx::dos_to_filetime(i.time), icon: -1, thumb: -2, hdr: false }).collect();
@@ -158,7 +164,7 @@ pub(super) fn changed_at(dir: &Path) -> Option<std::time::SystemTime> { fs::meta
 // shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
 pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
     let (list, dir, paths) = selected();
-    if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
+    if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || network::is_network(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
     let root: PathBuf = dir.components().take(2).collect();
     if windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) == 4 { return; } // DRIVE_REMOTE
     if changed_at(&dir) == SEEN_CHANGE.get() { return; }
@@ -177,7 +183,8 @@ pub(super) unsafe fn refresh_if_changed(h: HWND) { unsafe {
 }}
 
 pub(super) fn load(h: HWND, dir: PathBuf) {
-    let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
+    // taken before reading, so a change in between is not missed; never for \\server, which may not answer for long
+    let seen = if network::is_net_view(&dir) { None } else { changed_at(&dir) };
     let Some(rows) = rows_of(&dir) else { return };
     SEEN_CHANGE.set(seen);
     if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
@@ -204,7 +211,7 @@ pub(super) fn load(h: HWND, dir: PathBuf) {
         put(list, LVM_DELETEALLITEMS, 0, 0);
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
     }
-    if !this_pc(&dir) {
+    if !this_pc(&dir) && !network::is_net_view(&dir) {
         folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
     }
 }

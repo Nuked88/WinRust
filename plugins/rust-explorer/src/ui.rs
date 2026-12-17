@@ -59,15 +59,29 @@ fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with_borrow(|c| c.iter().p
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
     if this_pc(dir) { return vec![(pc_label().into(), dir.to_path_buf())]; }
+    // network paths start at Network: Network > \\server > share > folders
+    let net = (crate::network::label().to_string(), PathBuf::from(crate::network::NETWORK));
+    if crate::network::is_network(dir) { return vec![net]; }
+    if let Some(server) = crate::network::unc_server(dir) { return vec![net, (format!(r"\\{server}"), dir.to_path_buf())]; }
     let mut acc = PathBuf::new();
-    dir.components().filter_map(|c| {
+    let mut v: Vec<(String, PathBuf)> = dir.components().filter_map(|c| {
         acc.push(c.as_os_str());
         match c {
             std::path::Component::RootDir => None, // folded into the drive part
             std::path::Component::Prefix(p) => { acc.push("\\"); Some((p.as_os_str().to_string_lossy().into_owned(), acc.clone())) }
             _ => Some((c.as_os_str().to_string_lossy().into_owned(), acc.clone())),
         }
-    }).collect()
+    }).collect();
+    if let Some(std::path::Component::Prefix(p)) = dir.components().next()
+        && let std::path::Prefix::UNC(server, share) = p.kind()
+        && !crate::network::is_wsl(&server.to_string_lossy()) // a Linux distribution is not on the network
+        && let Some(first) = v.first_mut()
+    {
+        let server = format!(r"\\{}", server.to_string_lossy());
+        first.0 = share.to_string_lossy().into_owned();
+        v.splice(0..0, [net, (server.clone(), PathBuf::from(server))]);
+    }
+    v
 }
 
 thread_local! {
@@ -784,16 +798,18 @@ pub unsafe fn paint_status(h: HWND) {
                 n += 1;
                 if !r.dir { bytes += r.size; }
             }
-            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes, this_pc(&s.dir) && !searching())
+            let net = if searching() { None } else { crate::network::status(&s.dir) }; // still asking the network, or found nothing
+            (s.rows.iter().filter(|r| !r.hdr).count(), n, bytes, this_pc(&s.dir) && !searching(), net)
         })
     });
-    if let Some((n, sel, bytes, drives)) = snap {
+    if let Some((n, sel, bytes, drives, net)) = snap {
         let selected = |s: usize| tf!("выбрано: {}", "{} selected", ja: "{} 個選択", pt: "{} selecionado(s)", zh: "已选择 {} 项", es: "{} seleccionados", de: "{} ausgewählt", fr: "{} élément(s) sélectionné(s)", tr: "{} seçili", tw: "已選取 {} 個項目", s);
         let left = match (sel, bytes) {
             (0, _) => items_text(n),
             (s, 0) => format!("{}  \u{00B7}  {}", items_text(n), selected(s)),
             (s, b) => format!("{}  \u{00B7}  {}  \u{00B7}  {}", items_text(n), selected(s), size_text(b)),
         };
+        let left = net.unwrap_or(left);
         let left = crate::jobs::status_text().unwrap_or(left); // a copy, packing or unpacking in progress
         let by = [
             t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"),
@@ -914,6 +930,8 @@ thread_local! {
     static NAVWND: Cell<isize> = const { Cell::new(0) };
     static NAVHOT: Cell<i32> = const { Cell::new(-1) };
     static NAVSCROLL: Cell<i32> = const { Cell::new(0) }; // px the pane is scrolled down (many drives, #326)
+    static NAVGRAB: Cell<Option<i32>> = const { Cell::new(None) }; // dragging the pane's scrollbar: pointer y minus the thumb's top
+    static NAVBAR_HOT: Cell<bool> = const { Cell::new(false) }; // the pointer is over the scrollbar: it widens
     static KNOWN_FOLDERS: std::cell::OnceCell<Vec<pins::KnownFolder>> = const { std::cell::OnceCell::new() };
     static PIN_COUNT: Cell<usize> = const { Cell::new(0) };
 }
@@ -1074,6 +1092,8 @@ pub fn nav_init(h: HWND) {
         title: d.title.clone(), path: PathBuf::from(&d.root), glyph: if d.icon == SIID_DRIVENET { "\u{E8CE}" } else { "\u{EDA2}" }, cap: d.cap,
     }));
     DRIVES.set(drives);
+    // computers and their shares (#75); always there, like Explorer's: listing it is what asks the network
+    v.push(NavItem { title: crate::network::label().into(), path: PathBuf::from(crate::network::NETWORK), glyph: "\u{E968}", cap: None });
     v.push(NavItem { title: t!("Подключить сетевой диск…", "Map network drive…", ja: "ネットワーク ドライブの割り当て…", pt: "Mapear unidade de rede…", zh: "映射网络驱动器…", es: "Conectar a unidad de red…", fr: "Connecter un lecteur réseau…", ko: "네트워크 드라이브 연결…").into(), path: PathBuf::from(MAPDRIVE), glyph: "\u{E710}", cap: None });
     for d in wsl_distros() {
         v.push(NavItem { path: PathBuf::from(format!(r"\\wsl.localhost\{d}\")), title: d, glyph: "\u{E756}", cap: None });
@@ -1117,12 +1137,67 @@ fn nav_clamp(cur: i32, by: i32, content: i32, view: i32) -> i32 {
     (cur + by).min(content - view).max(0)
 }
 
+/// Height of everything in the pane, its margins included.
+fn nav_content() -> i32 { NAV.with_borrow(|n| n.iter().map(nav_h).sum::<i32>()) + sc(16) }
+
 unsafe fn nav_scroll(hwnd: HWND, by: i32) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
-    let content = NAV.with_borrow(|n| n.iter().map(nav_h).sum::<i32>()) + sc(16);
-    let s = nav_clamp(NAVSCROLL.get(), by, content, cr.bottom);
+    let s = nav_clamp(NAVSCROLL.get(), by, nav_content(), cr.bottom);
     if NAVSCROLL.replace(s) != s { InvalidateRect(hwnd, ptr::null(), 0); }
+}
+
+// ---------- the pane's scrollbar (#75): thin, painted like the rest of the pane, only when the items do not fit ----------
+
+const BAR_W: i32 = 4; // the thumb at rest
+const BAR_W_HOT: i32 = 8; // under the pointer or dragged
+const BAR_HIT: i32 = 14; // the strip at the right edge that takes the pointer
+const BAR_PAD: i32 = 4; // the track's gap to the top and bottom edges
+
+/// The bar of a pane with client rect `cr`: (track top, track length, thumb top inside the track, thumb length).
+/// None when everything fits.
+fn nav_bar(cr: &RECT) -> Option<(i32, i32, i32, i32)> {
+    let (top, track) = (sc(BAR_PAD), cr.bottom - 2 * sc(BAR_PAD));
+    scrollbar::thumb(nav_content(), cr.bottom, NAVSCROLL.get(), track, sc(24)).map(|(at, len)| (top, track, at, len))
+}
+
+/// Whether x (client) is on the scrollbar strip of a pane that has a bar.
+unsafe fn on_nav_bar(hwnd: HWND, x: i32) -> bool {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut cr);
+    x >= cr.right - sc(BAR_HIT) && nav_bar(&cr).is_some()
+}
+
+/// Paints the bar onto the pane's back buffer.
+unsafe fn paint_nav_bar(dc: HDC, cr: &RECT) {
+    let Some((top, track, at, len)) = nav_bar(cr) else { return };
+    let (dragging, hot) = (NAVGRAB.get().is_some(), NAVBAR_HOT.get());
+    let wide = dragging || hot;
+    let bw = sc(if wide { BAR_W_HOT } else { BAR_W });
+    let right = cr.right - sc(4); // clear of the hairline on the pane's edge
+    if wide { fill(dc, rc(right - bw, top, right, top + track), mix(pal().bg, pal().text, 0.06), bw / 2); } // the track shows while in use
+    let thumb = if dragging { mix(pal().text, pal().accent, 0.5) } else { mix(pal().bg, pal().text, if hot { 0.45 } else { 0.25 }) };
+    fill(dc, rc(right - bw, top + at, right, top + at + len), thumb, bw / 2);
+}
+
+/// Mouse down on the bar: on the thumb a drag starts, in the track the pane moves a page towards the click.
+unsafe fn nav_bar_down(hwnd: HWND, y: i32) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let Some((top, _, at, len)) = nav_bar(&cr) else { return };
+    match scrollbar::page(y - top, at, len) {
+        0 => { NAVGRAB.set(Some(y - top - at)); SetCapture(hwnd); InvalidateRect(hwnd, ptr::null(), 0); }
+        dir => nav_scroll(hwnd, dir * (cr.bottom - sc(NAV_ROW)).max(sc(NAV_ROW))), // a page, keeping one row in sight
+    }
+}
+
+/// The pointer moved while dragging the thumb: the pane follows it.
+unsafe fn nav_bar_drag(hwnd: HWND, y: i32, grab: i32) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let Some((top, track, _, len)) = nav_bar(&cr) else { return };
+    let to = scrollbar::offset_at(nav_content(), cr.bottom, track, len, y - top - grab);
+    nav_scroll(hwnd, to - NAVSCROLL.get());
 }
 
 /// Item under y (None over headings or empty space).
@@ -1158,7 +1233,9 @@ unsafe fn paint_nav(hwnd: HWND) {
     let cur = ST.with(|c| c.try_borrow().ok().map(|s| s.dir.to_string_lossy().to_lowercase())).unwrap_or_default();
     let hot = NAVHOT.get();
     NAV.with_borrow(|n| {
-        let here = n.iter().enumerate().filter(|(_, it)| !it.path.as_os_str().is_empty() && cur.starts_with(&it.path.to_string_lossy().to_lowercase())).max_by_key(|(_, it)| it.path.as_os_str().len()).map(|(i, _)| i);
+        let here = n.iter().enumerate().filter(|(_, it)| !it.path.as_os_str().is_empty() && cur.starts_with(&it.path.to_string_lossy().to_lowercase())).max_by_key(|(_, it)| it.path.as_os_str().len()).map(|(i, _)| i)
+            // \\server\share that is no mapped drive or WSL: under Network
+            .or_else(|| n.iter().position(|it| crate::network::is_network(&it.path)).filter(|_| cur.starts_with(r"\\")));
         let mut y = sc(8) - NAVSCROLL.get();
         for (i, it) in n.iter().enumerate() {
             if it.path.as_os_str().is_empty() {
@@ -1192,6 +1269,7 @@ unsafe fn paint_nav(hwnd: HWND) {
             y += hgt;
         }
     });
+    paint_nav_bar(dc, &cr);
     fill(dc, rc(cr.right - 1, 0, cr.right, cr.bottom), pal().line, 0); // hairline between the pane and the list
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
@@ -1205,17 +1283,34 @@ unsafe fn paint_nav(hwnd: HWND) {
 
 pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+    let x = (lp & 0xFFFF) as i16 as i32;
     match m {
         WM_PAINT => paint_nav(h),
         WM_ERASEBKGND => return 1,
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
+        WM_MOUSEMOVE if NAVGRAB.get().is_some() => nav_bar_drag(h, y, NAVGRAB.get().unwrap_or(0)),
         WM_MOUSEMOVE => {
-            let k = nav_hit(y).map_or(-1, |i| i as i32);
+            let bar = on_nav_bar(h, x);
+            let k = if bar { -1 } else { nav_hit(y).map_or(-1, |i| i as i32) }; // no row lights up under the bar
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            if NAVHOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
+            if (NAVHOT.replace(k) != k) | (NAVBAR_HOT.replace(bar) != bar) { InvalidateRect(h, ptr::null(), 0); }
         }
-        WM_MOUSELEAVE => { NAVHOT.set(-1); InvalidateRect(h, ptr::null(), 0); }
+        WM_MOUSELEAVE => { NAVHOT.set(-1); NAVBAR_HOT.set(false); InvalidateRect(h, ptr::null(), 0); }
+        WM_LBUTTONDOWN if on_nav_bar(h, x) => nav_bar_down(h, y),
+        WM_LBUTTONUP if NAVGRAB.get().is_some() => { ReleaseCapture(); } // WM_CAPTURECHANGED ends the drag
+        WM_CAPTURECHANGED => {
+            if NAVGRAB.take().is_some() {
+                let mut at = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut at);
+                ScreenToClient(h, &mut at);
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                // still over the pane's bar: it stays wide, else it narrows again
+                NAVBAR_HOT.set(at.y >= 0 && at.y < cr.bottom && at.x < cr.right && on_nav_bar(h, at.x));
+                InvalidateRect(h, ptr::null(), 0);
+            }
+        }
         // one wheel notch (120) = two rows
         WM_MOUSEWHEEL => nav_scroll(h, -i32::from((wp >> 16) as u16 as i16) * sc(NAV_ROW * 2) / 120),
         WM_RBUTTONUP => {

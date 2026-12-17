@@ -43,9 +43,24 @@ pub(super) fn network_rows() -> Vec<Row> {
     for a in adapters {
         let open = EXPANDED.with_borrow(|e| e.as_deref() == Some(a.name.as_str()));
         let details = if open { a.details() } else { vec![] };
+        let edit = a.edit();
         rows.push(Row::Adapter(a, open));
         rows.extend(details.into_iter().map(|(l, v)| Row::Info(l, v)));
+        if open {
+            // changing the values above: each asks Windows for administrator rights (UAC) when applied
+            let ip_now = if edit.dhcp { t!("сейчас автоматически", "now automatic", ja: "現在は自動", pt: "agora automático", zh: "当前为自动", es: "ahora automática", de: "derzeit automatisch", fr: "actuellement automatique", tr: "şu an otomatik", tw: "目前為自動").to_string() } else { edit.ip_text() };
+            rows.push(Row::Item(t!("Задать IP-адрес вручную…", "Set a fixed IP address…", ja: "固定 IP アドレスを設定…", pt: "Definir um IP fixo…", zh: "设置固定 IP 地址…", es: "Establecer una IP fija…", de: "Feste IP-Adresse festlegen …", fr: "Définir une adresse IP fixe…", tr: "Sabit IP adresi ayarla…", tw: "設定固定 IP 位址…").into(), ip_now, Cmd::Net(edit.clone(), NetOp::Ip)));
+            rows.push(Row::Item(t!("Изменить DNS-серверы…", "Edit DNS servers…", ja: "DNS サーバーを編集…", pt: "Editar servidores DNS…", zh: "编辑 DNS 服务器…", es: "Editar servidores DNS…", de: "DNS-Server bearbeiten …", fr: "Modifier les serveurs DNS…", tr: "DNS sunucularını düzenle…", tw: "編輯 DNS 伺服器…").into(), edit.dns_text(), Cmd::Net(edit.clone(), NetOp::Dns)));
+            if !edit.dhcp {
+                rows.push(Row::Item(t!("Вернуть автоматические настройки (DHCP)", "Back to automatic (DHCP)", ja: "自動 (DHCP) に戻す", pt: "Voltar ao automático (DHCP)", zh: "恢复自动 (DHCP)", es: "Volver a automático (DHCP)", de: "Zurück zu automatisch (DHCP)", fr: "Revenir en automatique (DHCP)", tr: "Otomatiğe dön (DHCP)", tw: "恢復自動 (DHCP)").into(), String::new(), Cmd::Net(edit.clone(), NetOp::Dhcp)));
+            }
+            rows.push(Row::Item(t!("Отключить адаптер", "Turn off this adapter", ja: "このアダプターを無効にする", pt: "Desativar este adaptador", zh: "禁用此适配器", es: "Desactivar este adaptador", de: "Diesen Adapter deaktivieren", fr: "Désactiver cette carte", tr: "Bu bağdaştırıcıyı kapat", tw: "停用此介面卡").into(), String::new(), Cmd::Net(edit, NetOp::Disable)));
+        }
     }
+    // the classic pages: every adapter (also turned-off ones), its properties, protocols, sharing
+    rows.push(Row::Header(t!("Панель управления", "Control Panel", ja: "コントロール パネル", pt: "Painel de Controle", zh: "控制面板", es: "Panel de control", de: "Systemsteuerung", fr: "Panneau de configuration", tr: "Denetim Masası", tw: "控制台").into()));
+    rows.push(Row::Item(t!("Сетевые подключения (адаптеры)", "Network Connections (adapters)", ja: "ネットワーク接続 (アダプター)", pt: "Conexões de Rede (adaptadores)", zh: "网络连接（适配器）", es: "Conexiones de red (adaptadores)", de: "Netzwerkverbindungen (Adapter)", fr: "Connexions réseau (cartes)", tr: "Ağ Bağlantıları (bağdaştırıcılar)", tw: "網路連線（介面卡）").into(), "ncpa.cpl".into(), Cmd::Panel("ncpa")));
+    rows.push(Row::Item(t!("Центр управления сетями и общим доступом", "Network and Sharing Center", ja: "ネットワークと共有センター", pt: "Central de Rede e Compartilhamento", zh: "网络和共享中心", es: "Centro de redes y recursos compartidos", de: "Netzwerk- und Freigabecenter", fr: "Centre Réseau et partage", tr: "Ağ ve Paylaşım Merkezi", tw: "網路和共用中心").into(), String::new(), Cmd::Panel("sharing")));
     let radio = wifi::radio();
     RADIO.set(radio);
     if let Some((_, hw)) = radio {
@@ -203,11 +218,21 @@ pub(super) fn apps_rows(list: &[ext::App]) -> Vec<Row> {
     let order = if by_date { t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期", es: "fecha de instalación", de: "nach Installationsdatum", fr: "date d’installation", tr: "kurulum tarihi", tw: "安裝日期") } else { t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称", es: "nombre", de: "nach Name", fr: "nom", tr: "ad", tw: "名稱") };
     rows.push(Row::Item(t!("Приложения по умолчанию", "Default apps", ja: "既定のアプリ", pt: "Aplicativos padrão", zh: "默认应用", es: "Aplicaciones predeterminadas", de: "Standard-Apps", fr: "Applications par défaut", tr: "Varsayılan uygulamalar", tw: "預設應用程式").into(), t!("открыть параметры Windows", "open Windows Settings", ja: "Windows の設定を開く", pt: "abrir as Configurações do Windows", zh: "打开 Windows 设置", es: "abrir Configuración de Windows", de: "Windows-Einstellungen öffnen", fr: "ouvrir les paramètres Windows", tr: "Windows Ayarları'nı aç", tw: "開啟 Windows 設定").into(), Cmd::DefaultApps));
     rows.push(Row::Item(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式").into(), order.into(), Cmd::AppsSort));
-    let mut list: Vec<&ext::App> = list.iter().collect();
+    let filter = APP_FILTER.with_borrow(|f| f.clone());
+    rows.push(Row::Item(t!("Найти программу…", "Find a program…", ja: "プログラムを検索…", pt: "Encontrar um programa…", zh: "查找程序…", es: "Buscar un programa…", de: "Programm suchen …", fr: "Rechercher un programme…", tr: "Program bul…", tw: "尋找程式…").into(), filter.clone(), Cmd::AppsFind));
+    if !filter.is_empty() {
+        rows.push(Row::Item(t!("Показать все программы", "Show all programs", ja: "すべてのプログラムを表示", pt: "Mostrar todos os programas", zh: "显示所有程序", es: "Mostrar todos los programas", de: "Alle Programme anzeigen", fr: "Afficher tous les programmes", tr: "Tüm programları göster", tw: "顯示所有程式").into(), String::new(), Cmd::AppsClear));
+    }
+    // a click on a program below starts its uninstaller: say so before anyone clicks
+    rows.push(Row::Header(t!("Щелчок по программе удаляет её (с подтверждением)", "Click a program to uninstall it (you will be asked first)", ja: "プログラムをクリックするとアンインストールします (確認あり)", pt: "Clique num programa para desinstalá-lo (será pedida confirmação)", zh: "点击程序即可卸载（会先确认）", es: "Haz clic en un programa para desinstalarlo (se pedirá confirmación)", de: "Klicken Sie auf ein Programm, um es zu deinstallieren (mit Rückfrage)", fr: "Cliquez sur un programme pour le désinstaller (une confirmation est demandée)", tr: "Kaldırmak için bir programa tıkla (önce sorulur)", tw: "按一下程式即可解除安裝（會先確認）").into()));
+    let mut list: Vec<&ext::App> = list.iter().filter(|a| ext::matches(a, &filter)).collect();
+    if list.is_empty() {
+        rows.push(Row::Info(t!("Программы", "Programs", ja: "プログラム", pt: "Programas", zh: "程序", es: "Programas", de: "Programme", fr: "Programmes", tr: "Programlar", tw: "程式").into(), t!("ничего не найдено", "nothing found", ja: "見つかりません", pt: "nada encontrado", zh: "未找到", es: "no se encontró nada", de: "nichts gefunden", fr: "aucun résultat", tr: "bulunamadı", tw: "找不到").into()));
+    }
     if by_date {
         list.sort_by(|a, b| b.date.cmp(&a.date)); // newest first, undated last
     }
-    rows.extend(list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone()))));
+    rows.extend(list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.clone()))));
     rows
 }
 

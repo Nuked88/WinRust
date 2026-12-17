@@ -65,6 +65,26 @@ pub(super) unsafe fn open_prompt(hwnd: HWND, pr: Prompt) {
     }
 }
 
+/// The prompt with `text` already in its field, all of it selected (typing replaces it, an arrow key keeps it).
+pub(super) unsafe fn open_prompt_with(hwnd: HWND, pr: Prompt, text: &str) {
+    unsafe {
+        open_prompt(hwnd, pr);
+        let ed = APP.with_borrow(|a| a.edit);
+        if ed != 0 && !text.is_empty() {
+            SetWindowTextW(ed as HWND, wide(text).as_ptr());
+            SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+        }
+    }
+}
+
+/// A wrong value in the prompt: it stays open with `m` in red and the text selected.
+unsafe fn retry(ed: isize, pr: Prompt, m: &str) {
+    unsafe {
+        APP.with_borrow_mut(|a| (a.prompt, a.msg) = (Some(pr), Some(m.to_string())));
+        SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
+    }
+}
+
 /// The field's text; the buffer it passed through is wiped (it may be a password).
 pub(super) unsafe fn edit_text(ed: isize) -> String {
     unsafe {
@@ -161,6 +181,43 @@ pub(super) unsafe fn submit_prompt(hwnd: HWND) {
                     SendMessageW(ed as HWND, EM_SETSEL, 0, -1);
                 }
             }
+            Some(Prompt::AppFind) => {
+                APP_FILTER.with_borrow_mut(|f| *f = s.trim().to_string());
+                close_prompt(hwnd);
+                APP.with_borrow_mut(|a| a.scroll = 0);
+                refresh_page(hwnd);
+            }
+            Some(Prompt::Ip(e)) => match netedit::parse_addr(&s) {
+                Some(addr) => {
+                    // the gateway: the current one if it fits the new subnet, else the subnet's first address
+                    let gw = e.gw.filter(|g| netedit::parse_gw(&g.to_string(), addr.0, addr.1).is_ok()).map(|g| g.to_string()).unwrap_or_else(|| {
+                        let net = u32::from(addr.0) & u32::from(netedit::mask(addr.1));
+                        let first = std::net::Ipv4Addr::from(net + 1);
+                        if first == addr.0 { String::new() } else { first.to_string() }
+                    });
+                    open_prompt_with(hwnd, Prompt::Gw(e, addr), &gw);
+                }
+                None => retry(ed, Prompt::Ip(e), t!("Нужен адрес вида 192.168.1.20/24", "Type an address like 192.168.1.20/24", ja: "192.168.1.20/24 の形式で入力してください", pt: "Digite um endereço como 192.168.1.20/24", zh: "请输入类似 192.168.1.20/24 的地址", es: "Escribe una dirección como 192.168.1.20/24", de: "Adresse wie 192.168.1.20/24 eingeben", fr: "Saisissez une adresse comme 192.168.1.20/24", tr: "192.168.1.20/24 gibi bir adres yaz", tw: "請輸入類似 192.168.1.20/24 的位址")),
+            },
+            Some(Prompt::Gw(e, (ip, prefix))) => match netedit::parse_gw(&s, ip, prefix) {
+                Ok(gw) => {
+                    let dns = e.dns_text();
+                    open_prompt_with(hwnd, Prompt::Dns(e, Some((ip, prefix, gw))), &dns);
+                }
+                Err(netedit::GwError::NotAnAddress) => retry(ed, Prompt::Gw(e, (ip, prefix)), t!("Неверный адрес шлюза", "Not a valid gateway address", ja: "ゲートウェイのアドレスが無効です", pt: "Endereço de gateway inválido", zh: "网关地址无效", es: "Dirección de puerta de enlace no válida", de: "Keine gültige Gateway-Adresse", fr: "Adresse de passerelle non valide", tr: "Geçerli bir ağ geçidi adresi değil", tw: "閘道位址無效")),
+                Err(netedit::GwError::OtherSubnet) => retry(ed, Prompt::Gw(e, (ip, prefix)), t!("Шлюз должен быть в той же подсети", "The gateway must be in the same subnet", ja: "ゲートウェイは同じサブネット内にある必要があります", pt: "O gateway deve estar na mesma sub-rede", zh: "网关必须位于同一子网", es: "La puerta de enlace debe estar en la misma subred", de: "Das Gateway muss im selben Subnetz liegen", fr: "La passerelle doit être dans le même sous-réseau", tr: "Ağ geçidi aynı alt ağda olmalı", tw: "閘道必須位於同一子網路")),
+            },
+            Some(Prompt::Dns(e, step)) => match netedit::parse_dns(&s) {
+                Some(dns) => {
+                    close_prompt(hwnd);
+                    let plan = match step {
+                        Some((ip, prefix, gw)) => netedit::Plan::Static { ip, prefix, gw, dns },
+                        None => netedit::Plan::Dns(dns),
+                    };
+                    apply_net(e.name.clone(), e.index, plan);
+                }
+                None => retry(ed, Prompt::Dns(e, step), t!("До 4 адресов IPv4 через запятую", "Up to 4 IPv4 addresses, comma separated", ja: "IPv4 アドレスを 4 つまで、カンマ区切りで", pt: "Até 4 endereços IPv4, separados por vírgula", zh: "最多 4 个 IPv4 地址，用逗号分隔", es: "Hasta 4 direcciones IPv4 separadas por comas", de: "Bis zu 4 IPv4-Adressen, durch Komma getrennt", fr: "Jusqu’à 4 adresses IPv4 séparées par des virgules", tr: "Virgülle ayrılmış en fazla 4 IPv4 adresi", tw: "最多 4 個 IPv4 位址，以逗號分隔")),
+            },
             None => {}
         }
         s.as_bytes_mut().fill(0);
@@ -188,9 +245,54 @@ pub(super) unsafe fn wifi_click(hwnd: HWND, n: wifi::Net) {
     }
 }
 
-/// Right click on a saved network: disconnect / connect, forget.
+/// Right click on an adapter: change its address or DNS, go back to DHCP, turn it off, the classic pages.
+unsafe fn adapter_menu(hwnd: HWND, e: netedit::Edit, x: i32, y: i32) {
+    unsafe {
+        let items: [(usize, &str); 6] = [
+            (1, t!("Изменить IP-адрес…", "Edit IP address…", ja: "IP アドレスを編集…", pt: "Editar endereço IP…", zh: "编辑 IP 地址…", es: "Editar dirección IP…", de: "IP-Adresse bearbeiten …", fr: "Modifier l’adresse IP…", tr: "IP adresini düzenle…", tw: "編輯 IP 位址…")),
+            (2, t!("Изменить DNS-серверы…", "Edit DNS servers…", ja: "DNS サーバーを編集…", pt: "Editar servidores DNS…", zh: "编辑 DNS 服务器…", es: "Editar servidores DNS…", de: "DNS-Server bearbeiten …", fr: "Modifier les serveurs DNS…", tr: "DNS sunucularını düzenle…", tw: "編輯 DNS 伺服器…")),
+            (3, t!("Автоматически (DHCP)", "Automatic (DHCP)", ja: "自動 (DHCP)", pt: "Automático (DHCP)", zh: "自动 (DHCP)", es: "Automático (DHCP)", de: "Automatisch (DHCP)", fr: "Automatique (DHCP)", tr: "Otomatik (DHCP)", tw: "自動 (DHCP)")),
+            (4, t!("Отключить адаптер…", "Turn off adapter…", ja: "アダプターを無効にする…", pt: "Desativar adaptador…", zh: "禁用适配器…", es: "Desactivar adaptador…", de: "Adapter deaktivieren …", fr: "Désactiver la carte…", tr: "Bağdaştırıcıyı kapat…", tw: "停用介面卡…")),
+            (5, t!("Сетевые подключения (панель управления)", "Network Connections (Control Panel)", ja: "ネットワーク接続 (コントロール パネル)", pt: "Conexões de Rede (Painel de Controle)", zh: "网络连接（控制面板）", es: "Conexiones de red (Panel de control)", de: "Netzwerkverbindungen (Systemsteuerung)", fr: "Connexions réseau (Panneau de configuration)", tr: "Ağ Bağlantıları (Denetim Masası)", tw: "網路連線（控制台）")),
+            (6, t!("Центр управления сетями", "Network and Sharing Center", ja: "ネットワークと共有センター", pt: "Central de Rede e Compartilhamento", zh: "网络和共享中心", es: "Centro de redes y recursos compartidos", de: "Netzwerk- und Freigabecenter", fr: "Centre Réseau et partage", tr: "Ağ ve Paylaşım Merkezi", tw: "網路和共用中心")),
+        ];
+        let m = CreatePopupMenu();
+        for (id, label) in items {
+            if id == 4 || id == 5 {
+                AppendMenuW(m, MF_SEPARATOR, 0, null());
+            }
+            let w = wide(label);
+            AppendMenuW(m, MF_STRING, id, w.as_ptr()); // the menu copies the text
+        }
+        let mut pt = POINT { x, y };
+        ClientToScreen(hwnd, &mut pt);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+        DestroyMenu(m);
+        match cmd {
+            1 => net_op(hwnd, e, NetOp::Ip),
+            2 => net_op(hwnd, e, NetOp::Dns),
+            3 => net_op(hwnd, e, NetOp::Dhcp),
+            4 => net_op(hwnd, e, NetOp::Disable),
+            5 => drop(netedit::open_panel("ncpa")),
+            6 => drop(netedit::open_panel("sharing")),
+            _ => {}
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+/// Right click on a saved network: disconnect / connect, forget. On an adapter: its menu.
 pub(super) unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
+        let adapter = APP.with_borrow(|a| {
+            (x >= a.dpi * SIDE / 96).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
+                Row::Adapter(ad, _) => Some(ad.edit()),
+                _ => None,
+            })
+        });
+        if let Some(e) = adapter {
+            return adapter_menu(hwnd, e, x, y);
+        }
         let hit = APP.with_borrow(|a| {
             (x >= a.dpi * SIDE / 96).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
                 Row::Wifi(n, _) if n.profile.is_some() => Some(n.clone()),

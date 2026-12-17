@@ -1,5 +1,7 @@
 //! Network adapters (Wi-Fi and Ethernet) through GetAdaptersAddresses: addresses, gateway, DNS, MAC, DHCP, link speed, and
-//! whether Windows sees the internet through each (Network List Manager). Read-only: changing IP/DNS needs admin, left to Windows.
+//! whether Windows sees the internet through each (Network List Manager).
+//! Changing the IPv4 address, gateway and DNS (or going back to DHCP) needs admin: this exe starts itself elevated with
+//! `--net <ifindex> ...` (Windows asks through UAC), and that copy runs netsh.exe with fixed arguments (see `netsh_lines`).
 use std::net::{Ipv4Addr, Ipv6Addr};
 use windows_sys::Win32::{
     Foundation::*,
@@ -13,6 +15,7 @@ const OPER_UP: i32 = 1;
 
 pub struct Adapter {
     pub name: String,
+    pub index: u32, // IfIndex: what netsh is told, so a name with spaces or quotes never reaches a command line
     pub desc: String,
     pub wifi: bool,
     pub up: bool,
@@ -195,6 +198,7 @@ pub fn adapters() -> Vec<Adapter> {
                 let mac = a.PhysicalAddress[..(a.PhysicalAddressLength as usize).min(8)].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
                 Adapter {
                     name: pwstr(a.FriendlyName),
+                    index: unsafe { a.Anonymous1.Anonymous.IfIndex },
                     desc: pwstr(a.Description),
                     wifi: a.IfType == IF_WIFI,
                     up: a.OperStatus == OPER_UP,
@@ -226,7 +230,7 @@ mod tests {
     use super::*;
 
     fn eth(up: bool, ip: [u8; 4], internet: Option<bool>) -> Adapter {
-        Adapter { name: "Ethernet".into(), desc: String::new(), wifi: false, up, speed: 1_000_000_000, ipv4: vec![(Ipv4Addr::from(ip), 24)], ipv6: vec![], gateway: vec![], dns: vec![], mac: String::new(), traffic: (0, 0), dhcp: true, internet }
+        Adapter { name: "Ethernet".into(), index: 7, desc: String::new(), wifi: false, up, speed: 1_000_000_000, ipv4: vec![(Ipv4Addr::from(ip), 24)], ipv6: vec![], gateway: vec![], dns: vec![], mac: String::new(), traffic: (0, 0), dhcp: true, internet }
     }
 
     #[test]

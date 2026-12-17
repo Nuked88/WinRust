@@ -46,6 +46,8 @@ mod startup;
 mod navigate;
 mod finding;
 mod edits;
+mod network; // the Network place: computers, a server's shares (listed off the UI thread)
+mod scrollbar; // the left pane's scrollbar geometry (pure)
 use places::*;
 use desktop::*;
 use listing::*;
@@ -1761,6 +1763,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_NOTIFY => on_notify(h, lp),
             WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
             WM_APP => { reload(h); 0 }
+            network::WM_NETROWS => { network::arrived(h, wp); 0 }
             WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
             shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }
             WM_JOB => {
@@ -1814,6 +1817,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         if !q.trim().is_empty() { search(h, q.trim()); SetFocus(list); return 0; } // keep the query in the bar
                     } else if is_this_pc_address(text) || text.eq_ignore_ascii_case(pc_label()) {
                         load(h, THIS_PC.into());
+                    } else if network::is_network_address(text) {
+                        load(h, network::NETWORK.into());
+                    } else if network::is_net_view(Path::new(text)) {
+                        load(h, PathBuf::from(text)); // \\server: its shares, asked in the background (no login box for a bare server)
                     } else {
                         let p = PathBuf::from(text);
                         // \\server\share that is not open yet: Windows asks for the login (#23)
@@ -1885,7 +1892,7 @@ fn main() {
         return winrust_common::settings::open_and_wait(&env::args().nth(2).unwrap_or_default());
     }
     let bin = bin_wanted();
-    if let Some(t) = namespace_target().filter(|t| !bin && !is_this_pc_address(t)) {
+    if let Some(t) = namespace_target().filter(|t| !bin && !is_this_pc_address(t) && !network::is_network_address(t)) {
         // control.exe opens its own window; explorer.exe given a namespace address opens it directly (no folder verb involved)
         // Only the "open" verb of folders is ours: control.exe and explorer.exe <address> both come back here through it
         // (an endless control.exe <-> rust-explorer loop, flickering cursor). The "explore" verb still has Explorer's own

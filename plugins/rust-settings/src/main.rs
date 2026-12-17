@@ -9,7 +9,9 @@
 // Safety: only documented Win32/WinRT calls (the one undocumented piece is the default-device switch of the sound panel, see audio.rs);
 // written are the HKCU values in `pages()`, the proxy values, the display mode and layout, the audio volume/mute/default device,
 // Wi-Fi profiles through the WLAN API (a password typed here goes only into the profile Windows stores), the night-light setting;
-// started: a program's own uninstaller after a second click, and this exe again for the night-light filter. No shell, no strings run as commands.
+// started: a program's own uninstaller after a confirmation box, this exe again for the night-light filter, this exe elevated
+// (`--net`, UAC asks) to change an adapter's address / DNS through netsh with parsed values, and control.exe for the classic
+// network pages. No shell, no strings run as commands.
 // Display: resolution, refresh rate, scale (undocumented DisplayConfig type -4, the one Windows' Settings uses), orientation, HDR.
 // Several displays: pick the display the rows act on, extend/duplicate/one screen only (confirmed like a resolution), make main.
 // shortcut: night light is a colour filter of our own (a gamma ramp kept by a helper process), not Windows' schedule-driven one (an undocumented per-build blob).
@@ -24,6 +26,7 @@ mod ext;
 mod hotspot;
 mod menu;
 mod net;
+mod netedit;
 mod power;
 mod sys;
 mod wifi;
@@ -127,7 +130,11 @@ enum Cmd {
     Vpn(ext::Vpn),
     CleanTemp,
     EmptyBin,
-    Uninstall(String),
+    Uninstall(ext::App),
+    AppsFind,  // asks for text to filter the programs by
+    AppsClear, // shows every program again
+    Net(netedit::Edit, NetOp),
+    Panel(&'static str), // a classic Control Panel page, see netedit::open_panel
     BtPair(String),
     BtUnpair(String),
     BtScan,
@@ -140,6 +147,17 @@ enum Cmd {
     Wallpaper,
     DefaultApps,
 }
+
+/// What a click on one of an adapter's edit rows (or its right-click menu) does.
+#[derive(Clone, Copy, PartialEq)]
+enum NetOp {
+    Ip,      // address, then gateway, then DNS
+    Dns,     // only the DNS servers
+    Dhcp,    // all automatic again
+    Disable, // turn the adapter off
+}
+
+thread_local! { static APP_FILTER: RefCell<String> = const { RefCell::new(String::new()) } } // the Apps page shows names containing it
 
 const CONFIRM_SECS: u32 = 15;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not in windows-sys' enabled modules
@@ -169,7 +187,6 @@ struct App {
     pick: Option<Pick>,     // an open drop-down list of values
     arr: Option<ArrDrag>,   // a display of the arrangement picture is being dragged
     layout: Vec<display::Mon>, // the displays as the picture shows them
-    armed: Option<String>,  // the row (by label) whose destructive action waits for a second click
     apps: Option<Vec<ext::App>>, // the installed programs, read when the page opens
 }
 
@@ -207,6 +224,13 @@ enum Prompt {
     /// The mobile hotspot's network name / password.
     HotName,
     HotPass,
+    /// An adapter's fixed IPv4 address, then its gateway, then its DNS servers (with the address when it is the last step
+    /// of `Ip`, None when only the DNS servers change).
+    Ip(netedit::Edit),
+    Gw(netedit::Edit, (std::net::Ipv4Addr, u8)),
+    Dns(netedit::Edit, Option<(std::net::Ipv4Addr, u8, Option<std::net::Ipv4Addr>)>),
+    /// Text to filter the installed programs by.
+    AppFind,
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -492,6 +516,10 @@ fn main() {
     // the bar's quick settings tile switches the same filter as the Display page
     if let [_, cmd, k] = &std::env::args().collect::<Vec<_>>()[..] && cmd == "--nightset" {
         return ext::set_night(k.parse().unwrap_or(0));
+    }
+    // the elevated copy that changes an adapter's address or DNS (started by netedit::elevate)
+    if std::env::args().nth(1).as_deref() == Some("--net") {
+        netedit::helper(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     audio::init();
     unsafe {

@@ -99,7 +99,7 @@ pub(super) fn parse_tab(s: &str) -> Option<(PathBuf, Option<String>)> {
 pub(super) fn give_to_open_window() -> bool {
     use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
     let (dir, name) = window_target();
-    let dir = if this_pc(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
+    let dir = if this_pc(&dir) || sh::is_portable(&dir) || network::is_network(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
     let text = w(&format!("{}\0{}", dir.display(), name.unwrap_or_default()));
     unsafe {
         let open = FindWindowW(w("RustExplorer").as_ptr(), ptr::null());

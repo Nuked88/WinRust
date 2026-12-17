@@ -233,7 +233,7 @@ pub(super) fn edit_pin(h: HWND, path: &Path, action: pins::Action) {
 }
 
 pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
-    if sh::is_portable(&path) { return; }
+    if sh::is_portable(&path) || network::is_network(&path) { return; }
     let extra = [(MENU_PIN, pins::Action::Unpin.label())];
     match sh::show(h, std::slice::from_ref(&path), if pinned_row { &extra } else { &[] }, pinned_row.then_some(at)) {
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => edit_pin(h, &path, pins::Action::Unpin),

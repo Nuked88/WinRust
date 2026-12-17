@@ -116,6 +116,9 @@ pub(super) fn note(s: String) {
 /// outside the borrow of the state: the Win32/COM calls that read them can run the window procedure (STA message pumping).
 pub(super) unsafe fn refresh_page(hwnd: HWND) {
     unsafe {
+        if ext::APPS_STALE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            APP.with_borrow_mut(|a| a.apps = None); // an uninstaller ended: read the programs again
+        }
         let (page, busy, mut apps) = APP.with_borrow_mut(|a| (a.page, a.pick.is_some() || a.drag.is_some() || a.arr.is_some(), a.apps.take()));
         let (rows, layout) = if busy { (None, None) } else { (dynamic(page, &mut apps), (page == 0).then(display::layout)) };
         APP.with_borrow_mut(|a| {
@@ -140,7 +143,7 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
     unsafe {
         close_prompt(hwnd);
         APP.with_borrow_mut(|a| {
-            (a.pick, a.armed) = (None, None);
+            a.pick = None;
             (a.page, a.scroll, a.hover) = (i, 0, None);
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again
@@ -163,12 +166,63 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
     }
 }
 
-pub(super) fn once_more(label: &str) -> bool {
-    APP.with_borrow_mut(|a| {
-        let again = a.armed.as_deref() == Some(label);
-        a.armed = if again { None } else { Some(label.to_string()) };
-        again
-    })
+/// A Windows Yes/No box with a warning icon; "No" is the default button, so Enter alone never confirms.
+pub(super) unsafe fn confirm(hwnd: HWND, title: &str, body: &str) -> bool {
+    unsafe { MessageBoxW(hwnd, wide(body).as_ptr(), wide(title).as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
+}
+
+/// The question before a program's own uninstaller is started: which program, from whom, what will happen.
+pub(super) fn uninstall_question(a: &ext::App) -> String {
+    let mut s = tf!("Удалить «{}» с этого компьютера?", "Uninstall \"{}\" from this PC?", ja: "このPCから「{}」をアンインストールしますか?", pt: "Desinstalar \"{}\" deste PC?", zh: "要从此电脑卸载“{}”吗？", es: "¿Desinstalar «{}» de este equipo?", de: "„{}“ von diesem PC deinstallieren?", fr: "Désinstaller « {} » de ce PC ?", tr: "\"{}\" bu bilgisayardan kaldırılsın mı?", tw: "要從此電腦解除安裝「{}」嗎？", a.name);
+    let info = app_info(a);
+    if !a.publisher.is_empty() || !info.is_empty() {
+        s.push_str("\n\n");
+        s.push_str(&[a.publisher.as_str(), info.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  "));
+    }
+    s.push_str("\n\n");
+    s.push_str(t!("Будет запущена программа удаления этого приложения. Удалённое приложение не восстановить отсюда.", "The program's own uninstaller will start. An uninstalled program cannot be brought back from here.", ja: "このプログラムのアンインストーラーが起動します。アンインストールしたプログラムはここから元に戻せません。", pt: "O desinstalador do próprio programa será iniciado. Um programa desinstalado não pode ser restaurado aqui.", zh: "将启动该程序自带的卸载程序。卸载后无法在此恢复。", es: "Se iniciará el desinstalador del propio programa. Un programa desinstalado no se puede recuperar desde aquí.", de: "Das Deinstallationsprogramm der Anwendung wird gestartet. Eine deinstallierte Anwendung lässt sich hier nicht wiederherstellen.", fr: "Le programme de désinstallation de l’application va démarrer. Une application désinstallée ne peut pas être restaurée d’ici.", tr: "Programın kendi kaldırıcısı başlatılacak. Kaldırılan program buradan geri getirilemez.", tw: "將啟動該程式自己的解除安裝程式。解除安裝後無法在此復原。"));
+    s
+}
+
+/// Starts the elevated change of an adapter and reports how it ended in the bottom bar.
+pub(super) fn apply_net(name: String, index: u32, plan: netedit::Plan) {
+    note(t!("Подтвердите изменение в окне Windows…", "Confirm the change in the Windows prompt…", ja: "Windows の確認画面で変更を承認してください…", pt: "Confirme a alteração na janela do Windows…", zh: "请在 Windows 提示中确认更改…", es: "Confirma el cambio en el aviso de Windows…", de: "Bestätigen Sie die Änderung in der Windows-Abfrage …", fr: "Confirmez la modification dans la fenêtre de Windows…", tr: "Değişikliği Windows isteminde onayla…", tw: "請在 Windows 提示中確認變更…").into());
+    netedit::elevate(index, plan, move |o| {
+        note(match o {
+            netedit::Outcome::Done => tf!("Параметры «{}» изменены", "\"{}\" settings changed", ja: "「{}」の設定を変更しました", pt: "Configurações de \"{}\" alteradas", zh: "已更改“{}”的设置", es: "Configuración de «{}» cambiada", de: "Einstellungen von „{}“ geändert", fr: "Paramètres de « {} » modifiés", tr: "\"{}\" ayarları değiştirildi", tw: "已變更「{}」的設定", name),
+            netedit::Outcome::Cancelled => t!("Изменение отменено", "Change cancelled", ja: "変更を取り消しました", pt: "Alteração cancelada", zh: "已取消更改", es: "Cambio cancelado", de: "Änderung abgebrochen", fr: "Modification annulée", tr: "Değişiklik iptal edildi", tw: "已取消變更").into(),
+            netedit::Outcome::Failed => tf!("Windows не изменила «{}»", "Windows did not change \"{}\"", ja: "Windows は「{}」を変更しませんでした", pt: "O Windows não alterou \"{}\"", zh: "Windows 未更改“{}”", es: "Windows no cambió «{}»", de: "Windows hat „{}“ nicht geändert", fr: "Windows n’a pas modifié « {} »", tr: "Windows \"{}\" ayarını değiştirmedi", tw: "Windows 未變更「{}」", name),
+        });
+    });
+}
+
+/// A click on an adapter's edit rows or its right-click menu.
+pub(super) unsafe fn net_op(hwnd: HWND, e: netedit::Edit, op: NetOp) {
+    unsafe {
+        let title = t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络", es: "Red", de: "Netzwerk", fr: "Réseau", tr: "Ağ", tw: "網路");
+        match op {
+            NetOp::Ip => {
+                let text = e.ip_text();
+                open_prompt_with(hwnd, Prompt::Ip(e), &text);
+            }
+            NetOp::Dns => {
+                let text = e.dns_text();
+                open_prompt_with(hwnd, Prompt::Dns(e, None), &text);
+            }
+            NetOp::Dhcp => {
+                let body = tf!("«{}» будет получать адрес и DNS автоматически (DHCP).", "\"{}\" will get its address and DNS automatically (DHCP).", ja: "「{}」はアドレスと DNS を自動 (DHCP) で取得します。", pt: "\"{}\" obterá endereço e DNS automaticamente (DHCP).", zh: "“{}”将自动 (DHCP) 获取地址和 DNS。", es: "«{}» obtendrá la dirección y el DNS automáticamente (DHCP).", de: "„{}“ bezieht Adresse und DNS automatisch (DHCP).", fr: "« {} » obtiendra son adresse et son DNS automatiquement (DHCP).", tr: "\"{}\" adresini ve DNS'i otomatik (DHCP) alacak.", tw: "「{}」將自動 (DHCP) 取得位址與 DNS。", e.name);
+                if confirm(hwnd, title, &body) {
+                    apply_net(e.name, e.index, netedit::Plan::Dhcp);
+                }
+            }
+            NetOp::Disable => {
+                let body = tf!("Отключить адаптер «{}»? Подключение через него пропадёт.\n\nВключить его снова: «Сетевые подключения (панель управления)» на этой странице.", "Turn off the adapter \"{}\"? Its connection will drop.\n\nTo turn it back on: \"Network Connections (Control Panel)\" on this page.", ja: "アダプター「{}」を無効にしますか? その接続は切断されます。\n\n再度有効にするには、このページの「ネットワーク接続 (コントロール パネル)」を使います。", pt: "Desativar o adaptador \"{}\"? A conexão dele cairá.\n\nPara reativá-lo: \"Conexões de Rede (Painel de Controle)\" nesta página.", zh: "要禁用适配器“{}”吗？其连接将断开。\n\n重新启用：本页的“网络连接（控制面板）”。", es: "¿Desactivar el adaptador «{}»? Su conexión se cortará.\n\nPara volver a activarlo: «Conexiones de red (Panel de control)» en esta página.", de: "Adapter „{}“ deaktivieren? Seine Verbindung wird getrennt.\n\nWieder aktivieren: „Netzwerkverbindungen (Systemsteuerung)“ auf dieser Seite.", fr: "Désactiver la carte « {} » ? Sa connexion sera coupée.\n\nPour la réactiver : « Connexions réseau (Panneau de configuration) » sur cette page.", tr: "\"{}\" bağdaştırıcısı kapatılsın mı? Bağlantısı kesilecek.\n\nYeniden açmak için bu sayfadaki \"Ağ Bağlantıları (Denetim Masası)\".", tw: "要停用介面卡「{}」嗎？其連線將中斷。\n\n若要重新啟用：本頁的「網路連線（控制台）」。", e.name);
+                if confirm(hwnd, title, &body) {
+                    apply_net(e.name, e.index, netedit::Plan::Disable);
+                }
+            }
+        }
+    }
 }
 
 /// What a click on an `Item` row does.
@@ -176,20 +230,32 @@ pub(super) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
     unsafe {
         let say = |m: String| APP.with_borrow_mut(|a| a.msg = Some(m));
         match cmd {
-            // destructive ones need a second click on the same row
-            Cmd::Uninstall(c) => {
-                if once_more(label) {
-                    say(if ext::uninstall(&c) { tf!("Запущено удаление «{}»", "Uninstalling \"{}\"", ja: "「{}」をアンインストールしています", pt: "Desinstalando \"{}\"", zh: "正在卸载“{}”", es: "Desinstalando «{}»", de: "„{}“ wird deinstalliert", fr: "Désinstallation de « {} »", tr: "\"{}\" kaldırılıyor", tw: "正在解除安裝「{}」", label) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", label) });
+            // destructive ones ask first, in a box that names what goes and defaults to No
+            Cmd::Uninstall(app) => {
+                let title = t!("Удаление программы", "Uninstall a program", ja: "プログラムのアンインストール", pt: "Desinstalar um programa", zh: "卸载程序", es: "Desinstalar un programa", de: "Programm deinstallieren", fr: "Désinstaller un programme", tr: "Program kaldır", tw: "解除安裝程式");
+                if confirm(hwnd, title, &uninstall_question(&app)) {
+                    say(if ext::uninstall(&app.uninstall, ping) { tf!("Запущено удаление «{}»: следуйте его окну", "Uninstalling \"{}\": follow its window", ja: "「{}」をアンインストールしています: 表示されるウィンドウに従ってください", pt: "Desinstalando \"{}\": siga a janela dele", zh: "正在卸载“{}”：请按照其窗口操作", es: "Desinstalando «{}»: sigue su ventana", de: "„{}“ wird deinstalliert: folgen Sie seinem Fenster", fr: "Désinstallation de « {} » : suivez sa fenêtre", tr: "\"{}\" kaldırılıyor: penceresini izle", tw: "正在解除安裝「{}」：請依照其視窗操作", app.name) } else { tf!("Не удалось запустить удаление «{}»", "Could not start uninstalling \"{}\"", ja: "「{}」のアンインストールを開始できませんでした", pt: "Não foi possível iniciar a desinstalação de \"{}\"", zh: "无法开始卸载“{}”", es: "No se pudo iniciar la desinstalación de «{}»", de: "Deinstallation von „{}“ konnte nicht gestartet werden", fr: "Impossible de démarrer la désinstallation de « {} »", tr: "\"{}\" kaldırma işlemi başlatılamadı", tw: "無法開始解除安裝「{}」", app.name) });
                 }
             }
             Cmd::BtUnpair(id) => {
-                if once_more(label) {
+                let body = tf!("Удалить устройство «{}»? Чтобы снова пользоваться им, его придётся сопрячь заново.", "Remove the device \"{}\"? You will have to pair it again to use it.", ja: "デバイス「{}」を削除しますか? 再び使うにはペアリングし直す必要があります。", pt: "Remover o dispositivo \"{}\"? Será preciso pareá-lo de novo para usá-lo.", zh: "要删除设备“{}”吗？需要重新配对才能再次使用。", es: "¿Quitar el dispositivo «{}»? Tendrás que volver a emparejarlo para usarlo.", de: "Gerät „{}“ entfernen? Zum erneuten Verwenden muss es neu gekoppelt werden.", fr: "Supprimer l’appareil « {} » ? Il faudra l’associer à nouveau pour l’utiliser.", tr: "\"{}\" aygıtı kaldırılsın mı? Kullanmak için yeniden eşleştirmen gerekecek.", tw: "要移除裝置「{}」嗎？需要重新配對才能再次使用。", label);
+                if confirm(hwnd, "Bluetooth", &body) {
                     bt::unpair(id, ping);
                 }
             }
             c => {
-                APP.with_borrow_mut(|a| a.armed = None);
                 match c {
+                    Cmd::AppsFind => {
+                        let f = APP_FILTER.with_borrow(|f| f.clone());
+                        open_prompt_with(hwnd, Prompt::AppFind, &f);
+                    }
+                    Cmd::AppsClear => APP_FILTER.with_borrow_mut(|f| f.clear()),
+                    Cmd::Net(e, op) => net_op(hwnd, e, op),
+                    Cmd::Panel(which) => {
+                        if !netedit::open_panel(which) {
+                            say(t!("Не удалось открыть панель управления", "Could not open the Control Panel", ja: "コントロール パネルを開けませんでした", pt: "Não foi possível abrir o Painel de Controle", zh: "无法打开控制面板", es: "No se pudo abrir el Panel de control", de: "Die Systemsteuerung konnte nicht geöffnet werden", fr: "Impossible d’ouvrir le Panneau de configuration", tr: "Denetim Masası açılamadı", tw: "無法開啟控制台").into());
+                        }
+                    }
                     Cmd::Vpn(v) => {
                         let name = v.name.clone();
                         if v.on {

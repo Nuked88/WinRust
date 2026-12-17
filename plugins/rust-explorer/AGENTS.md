@@ -16,6 +16,8 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 | `listing.rs` | reading a folder into rows, sorting and grouping them. |
 | `menu.rs` | WinRust menu drawing on top of native, keyboard-accessible popup menus. Desktop item menus reuse it without re |
 | `menus.rs` | the context menus and "open terminal here". |
+| `network.rs` | the Network place (#75): computers from the shell's Network folder, `\\server` shares by NetShareEnum, both listed on a worker thread (WM_NETROWS). |
+| `scrollbar.rs` | the left pane's scrollbar geometry: thumb from the scroll state, offset from a drag (pure, tested). |
 | `navigate.rs` | going to folders, the address bar, tabs and drive names. |
 | `pins.rs` | Rust Explorer's ordered Quick access list, independent of the Windows Shell's pins. / Compare paths that have |
 | `places.rs` | wallpaper, the saved window place and where the desktop icons may go. |

@@ -144,7 +144,8 @@ pub(super) unsafe fn app_menu(hwnd: HWND, h: i32) {
                 match PINS.with_borrow(|p| p.iter().position(|x| !lnk.is_empty() && wstr_of(&x.lnk) == lnk)) {
                     Some(p) => unpin(p),
                     None if lnk.is_empty() && manager.is_some() => pin_exe(&launch, ""),
-                    None if lnk.is_empty() => pin_exe(&exe, &proc_args(first_pid)),
+                    // its arguments too (a browser profile), minus what was about this one start (#79)
+                    None if lnk.is_empty() => pin_exe(&exe, &pinmatch::pin_args(&exe, &proc_args(first_pid))),
                     None => {}
                 }
                 refresh_buttons(); // the buttons hold indices into PINS: a stale one would index past the end on the next paint

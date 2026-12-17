@@ -79,14 +79,19 @@ pub(super) fn this_pc(path: &Path) -> bool { path.as_os_str() == THIS_PC }
 pub(super) fn pc_label() -> &'static str { t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑", es: "Este equipo", de: "Dieser PC", fr: "Ce PC", tr: "Bu Bilgisayar", tw: "本機", ko: "내 PC") }
 
 pub(super) fn address_text(path: &Path) -> String {
-    if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
+    if this_pc(path) { pc_label().into() } else if network::is_network(path) { network::label().into() } else { path.to_string_lossy().into_owned() }
 }
 
 pub(super) fn window_target() -> (PathBuf, Option<String>) {
-    if namespace_target().as_deref().is_some_and(is_this_pc_address) { (THIS_PC.into(), None) } else { start_target() }
+    let ns = namespace_target();
+    if ns.as_deref().is_some_and(is_this_pc_address) { (THIS_PC.into(), None) }
+    else if ns.as_deref().is_some_and(network::is_network_address) { (network::NETWORK.into(), None) }
+    else { start_target() }
 }
 
 pub(super) fn up_target(path: &Path) -> Option<PathBuf> {
+    if network::is_network(path) { return None; }
+    if let Some(up) = network::up(path) { return Some(up); } // a share -> its server -> Network
     path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
         .or_else(|| path.has_root().then(|| THIS_PC.into()))
 }
@@ -99,6 +104,7 @@ pub(super) fn drive_at(i: isize) -> Option<PathBuf> {
 
 pub(super) fn label(dir: &PathBuf) -> String {
     if this_pc(dir) { return pc_label().into(); }
+    if network::is_network(dir) { return network::label().into(); }
     dir.file_name().map_or_else(|| dir.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
 }
 

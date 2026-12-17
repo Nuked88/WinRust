@@ -318,13 +318,24 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         }
                     }
                     Row::Item(label, value, cmd) => {
-                        let armed = a.armed.as_deref() == Some(label.as_str());
+                        // a row whose click removes something says so under the pointer, in red, with a trash can
+                        let danger = matches!(cmd, Cmd::Uninstall(_) | Cmd::BtUnpair(_)) || matches!(cmd, Cmd::Net(_, NetOp::Disable));
+                        let armed = danger && a.hover == Some(i);
                         let lw = text_width(mem, body, label).min((inner.right - inner.left) * 3 / 5);
-                        text(mem, body, label, RECT { right: inner.left + lw, ..inner }, if armed { winrust_common::style::BAD } else { t.fg }, DT_LEFT);
-                        let value = if armed { t!("Нажмите ещё раз", "Click again", ja: "もう一度クリック", pt: "Clique de novo", zh: "再次点击", es: "Haz clic de nuevo", de: "Erneut klicken", fr: "Cliquez à nouveau", tr: "Tekrar tıkla", tw: "再按一下").to_string() } else { value.clone() };
+                        text(mem, body, label, RECT { right: inner.left + lw, ..inner }, t.fg, DT_LEFT);
+                        let value = if armed {
+                            match cmd {
+                                Cmd::Uninstall(_) => t!("Удалить…", "Uninstall…", ja: "アンインストール…", pt: "Desinstalar…", zh: "卸载…", es: "Desinstalar…", de: "Deinstallieren …", fr: "Désinstaller…", tr: "Kaldır…", tw: "解除安裝…"),
+                                Cmd::BtUnpair(_) => t!("Удалить устройство…", "Remove device…", ja: "デバイスを削除…", pt: "Remover dispositivo…", zh: "删除设备…", es: "Quitar dispositivo…", de: "Gerät entfernen …", fr: "Supprimer l’appareil…", tr: "Aygıtı kaldır…", tw: "移除裝置…"),
+                                _ => t!("Отключить…", "Turn off…", ja: "無効にする…", pt: "Desativar…", zh: "禁用…", es: "Desactivar…", de: "Deaktivieren …", fr: "Désactiver…", tr: "Kapat…", tw: "停用…"),
+                            }
+                            .to_string()
+                        } else {
+                            value.clone()
+                        };
                         let ink = if armed { winrust_common::style::BAD } else if matches!(cmd, Cmd::Vpn(v) if v.on) || value == t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", es: "Conectado", de: "Verbunden", fr: "Connecté", tr: "Bağlı", tw: "已連線") { t.accent } else { t.dim };
                         text(mem, body, &value, RECT { left: inner.left + lw + p(16), right: inner.right - p(22), ..inner }, ink, DT_RIGHT);
-                        text(mem, icon_s, "\u{E76C}", inner, t.dim, DT_RIGHT);
+                        text(mem, icon_s, if armed { "\u{E74D}" } else { "\u{E76C}" }, inner, if armed { winrust_common::style::BAD } else { t.dim }, DT_RIGHT);
                     }
                     Row::Arrange(k) => {
                         // the whole picture is drawn in every slot, clipped to it: scrolling shows the right part of it
@@ -393,6 +404,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                     Prompt::EapPass(n, _) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
                     Prompt::Key(n, true) => tf!("Пароль «{}» (пусто: открытая)", "Password for \"{}\" (empty: open)", ja: "「{}」のパスワード (空欄: オープン)", pt: "Senha de \"{}\" (vazio: aberta)", zh: "“{}”的密码（留空：开放网络）", es: "Contraseña para «{}» (vacía: red abierta)", de: "Kennwort für „{}“ (leer: offen)", fr: "Mot de passe pour « {} » (vide : réseau ouvert)", tr: "\"{}\" için parola (boş bırak: açık ağ)", tw: "「{}」的密碼（留空：開放式網路）", n.ssid),
                     Prompt::Key(n, false) => tf!("Пароль «{}»", "Password for \"{}\"", ja: "「{}」のパスワード", pt: "Senha de \"{}\"", zh: "“{}”的密码", es: "Contraseña para «{}»", de: "Kennwort für „{}“", fr: "Mot de passe pour « {} »", tr: "\"{}\" için parola", tw: "「{}」的密碼", n.ssid),
+                    Prompt::Ip(e) => tf!("1/3 «{}»: адрес IPv4 (192.168.1.20/24)", "1/3 \"{}\": IPv4 address (192.168.1.20/24)", ja: "1/3「{}」: IPv4 アドレス (192.168.1.20/24)", pt: "1/3 \"{}\": endereço IPv4 (192.168.1.20/24)", zh: "1/3“{}”：IPv4 地址 (192.168.1.20/24)", es: "1/3 «{}»: dirección IPv4 (192.168.1.20/24)", de: "1/3 „{}“: IPv4-Adresse (192.168.1.20/24)", fr: "1/3 « {} » : adresse IPv4 (192.168.1.20/24)", tr: "1/3 \"{}\": IPv4 adresi (192.168.1.20/24)", tw: "1/3「{}」：IPv4 位址 (192.168.1.20/24)", e.name),
+                    Prompt::Gw(e, _) => tf!("2/3 «{}»: шлюз (пусто: без шлюза)", "2/3 \"{}\": gateway (empty: none)", ja: "2/3「{}」: ゲートウェイ (空欄: なし)", pt: "2/3 \"{}\": gateway (vazio: nenhum)", zh: "2/3“{}”：网关（留空：无）", es: "2/3 «{}»: puerta de enlace (vacío: ninguna)", de: "2/3 „{}“: Gateway (leer: keines)", fr: "2/3 « {} » : passerelle (vide : aucune)", tr: "2/3 \"{}\": ağ geçidi (boş: yok)", tw: "2/3「{}」：閘道（留空：無）", e.name),
+                    Prompt::Dns(e, Some(_)) => tf!("3/3 «{}»: DNS через запятую (пусто: нет)", "3/3 \"{}\": DNS servers, comma separated (empty: none)", ja: "3/3「{}」: DNS サーバー、カンマ区切り (空欄: なし)", pt: "3/3 \"{}\": servidores DNS, separados por vírgula (vazio: nenhum)", zh: "3/3“{}”：DNS 服务器，逗号分隔（留空：无）", es: "3/3 «{}»: servidores DNS separados por comas (vacío: ninguno)", de: "3/3 „{}“: DNS-Server, durch Komma getrennt (leer: keine)", fr: "3/3 « {} » : serveurs DNS séparés par des virgules (vide : aucun)", tr: "3/3 \"{}\": virgülle ayrılmış DNS sunucuları (boş: yok)", tw: "3/3「{}」：DNS 伺服器，以逗號分隔（留空：無）", e.name),
+                    Prompt::Dns(e, None) => tf!("«{}»: DNS через запятую (пусто: автоматически)", "\"{}\": DNS servers, comma separated (empty: automatic)", ja: "「{}」: DNS サーバー、カンマ区切り (空欄: 自動)", pt: "\"{}\": servidores DNS, separados por vírgula (vazio: automático)", zh: "“{}”：DNS 服务器，逗号分隔（留空：自动）", es: "«{}»: servidores DNS separados por comas (vacío: automático)", de: "„{}“: DNS-Server, durch Komma getrennt (leer: automatisch)", fr: "« {} » : serveurs DNS séparés par des virgules (vide : automatique)", tr: "\"{}\": virgülle ayrılmış DNS sunucuları (boş: otomatik)", tw: "「{}」：DNS 伺服器，以逗號分隔（留空：自動）", e.name),
+                    Prompt::AppFind => t!("Найти программу по имени или издателю", "Find a program by name or publisher", ja: "名前または発行元でプログラムを検索", pt: "Encontrar um programa pelo nome ou editor", zh: "按名称或发布者查找程序", es: "Buscar un programa por nombre o editor", de: "Programm nach Name oder Herausgeber suchen", fr: "Rechercher un programme par nom ou éditeur", tr: "Programı ada veya yayımcıya göre bul", tw: "依名稱或發行者尋找程式").into(),
                 };
                 let label = a.msg.clone().unwrap_or(ask);
                 text(mem, body, &label, RECT { left: r.left + p(18), right: e.left - p(14), ..r }, if a.msg.is_some() { winrust_common::style::BAD } else { t.fg }, DT_LEFT);

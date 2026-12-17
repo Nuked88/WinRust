@@ -9,6 +9,15 @@ thread_local! {
     // hwnd -> (pid, when read, AppUserModelID, icon): the AUMID is a COM call and a host app's icon up to two 40 ms
     // WM_GETICON round trips, too much for every refresh; re-read after META_TTL (apps set both shortly after start)
     pub(super) static META: RefCell<HashMap<usize, (u32, u64, String, HICON)>> = RefCell::new(HashMap::new());
+    // pid -> the arguments it was started with: read only for windows of an exe that has a pin with arguments (#79)
+    static ARGS: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
+}
+
+/// The arguments the process of `w` was started with, read once per process.
+fn args_of(w: HWND) -> String {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(w, &mut pid) };
+    ARGS.with_borrow_mut(|m| m.entry(pid).or_insert_with(|| proc_args(pid)).clone())
 }
 
 pub(crate) fn refresh_buttons() {
@@ -51,6 +60,9 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
     let mut claimed: Vec<(usize, String)> = Vec::new();
     let explorer = file_explorer_exe();
     let explorer_pinned = !active && PINS.with_borrow(|p| p.iter().any(|p| p.target == explorer));
+    // processes that are gone: a new one may get the same pid
+    let pids: Vec<u32> = ordered.iter().map(|&w| { let mut pid = 0; unsafe { GetWindowThreadProcessId(w, &mut pid) }; pid }).collect();
+    ARGS.with_borrow_mut(|m| m.retain(|pid, _| pids.contains(pid)));
     for w in ordered {
         let exe = unsafe { exe_of(w) };
         if active && unsafe { file_manager::window(w, &exe) } {
@@ -66,8 +78,13 @@ pub(super) fn build_buttons(wins: Vec<HWND>) -> Vec<Btn> {
             if mine.is_empty() {
                 return (0..p.len()).find(|&i| !p[i].file_manager && pin_of_other_exe(&p[i].target, &p[i].args, &p[i].aumid, &exe, &id));
             }
-            let keys: Vec<pinmatch::PinKey> = mine.iter().map(|&i| (i, p[i].aumid.as_str())).collect();
-            pinmatch::pick_pin(&keys, &mut claimed, &id)
+            // a pin with arguments (a browser profile) also looks at what the window's process was started with (#79)
+            if mine.iter().all(|&i| p[i].args.trim().is_empty()) {
+                let keys: Vec<pinmatch::PinKey> = mine.iter().map(|&i| (i, p[i].aumid.as_str())).collect();
+                return pinmatch::pick_pin(&keys, &mut claimed, &id);
+            }
+            let keys: Vec<pinmatch::ArgPin> = mine.iter().map(|&i| (i, p[i].aumid.as_str(), p[i].args.as_str())).collect();
+            pinmatch::pick_pin_args(&keys, &mut claimed, &id, &args_of(w))
         });
         match pin {
             Some(i) if !split || btns[1 + i].wins.is_empty() => {
