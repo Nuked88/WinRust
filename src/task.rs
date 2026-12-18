@@ -44,7 +44,8 @@ impl Task<'_> {
         };
         let principal = match &user {
             Some(u) => format!("<UserId>{u}</UserId><LogonType>InteractiveToken</LogonType>"),
-            None => "<UserId>S-1-5-18</UserId><LogonType>ServiceAccount</LogonType>".into(),
+            // no LogonType for SYSTEM: recent Windows 11 builds refuse ServiceAccount in a 1.2 task (0x80041318)
+            None => "<UserId>S-1-5-18</UserId>".into(),
         };
         let level = if self.highest { "HighestAvailable" } else { "LeastPrivilege" };
         let (instances, limit, extra) = match self.when {
@@ -107,7 +108,7 @@ mod tests {
         assert!(x.contains("<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"));
         assert!(x.contains("<Priority>4</Priority>"));
         let u = Task { name: "u", exe: Path::new(r"C:\u.exe"), args: "", user: None, highest: true, when: When::BootAndDaily }.xml();
-        assert!(u.contains("<UserId>S-1-5-18</UserId><LogonType>ServiceAccount</LogonType><RunLevel>HighestAvailable</RunLevel>"));
+        assert!(u.contains("<UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel>"));
         assert!(u.contains("<RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>") && !u.contains("<Arguments>"));
         let d = Task { name: "d", exe: Path::new(r"C:\d.exe"), args: "", user: Some("S-1-5-21-1"), highest: true, when: When::OnDemand }.xml();
         assert!(d.contains("<Triggers></Triggers>") && d.contains("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>"));

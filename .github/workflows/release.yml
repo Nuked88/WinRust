@@ -1,0 +1,57 @@
+# Publishes a signed release of this fork when a tag like v0.9.0 is pushed. The auto-updater (src/update) of every
+# installed copy reads manifest.txt / manifest.sig from the latest release here.
+# Needs the repository secret WINRUST_SIGNING_KEY: the hex private key whose public half is update-key.pub.
+# The tag must equal the version in Cargo.toml: the installer compares its own version with the release.
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            plugins/rust-search
+            plugins/chrome-rs
+      - name: Tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]*)"').Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME but Cargo.toml says v$v" }
+      - name: Build all (plugins, payload, installer)
+        run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
+      - name: Clippy and tests
+        run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1
+      - name: Sign the manifest
+        shell: pwsh
+        env:
+          KEY: ${{ secrets.WINRUST_SIGNING_KEY }}
+        run: |
+          if (-not $env:KEY) { throw 'secret WINRUST_SIGNING_KEY is missing' }
+          cargo build --release -p winrust-sign; if ($LASTEXITCODE) { throw 'winrust-sign build failed' }
+          $dir = "$env:RUNNER_TEMP\rel"; New-Item -ItemType Directory $dir | Out-Null
+          $keyFile = "$env:RUNNER_TEMP\k.key"; [IO.File]::WriteAllText($keyFile, $env:KEY.Trim())
+          Copy-Item target\release\plugin-launcher.exe "$dir\WinRust.exe"
+          $sha = (Get-FileHash "$dir\WinRust.exe" -Algorithm SHA256).Hash.ToLower()
+          $text = "winrust-manifest 1`nversion $env:GITHUB_REF_NAME`n$sha WinRust.exe`n"
+          [IO.File]::WriteAllText("$dir\manifest.txt", $text, (New-Object Text.UTF8Encoding $false))
+          $env:WINRUST_SIGNING_KEY = $keyFile
+          & target\release\winrust-sign.exe sign "$dir\manifest.txt" "$dir\manifest.sig"
+          $rc = $LASTEXITCODE; Remove-Item $keyFile
+          if ($rc) { throw 'signing failed' }
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = "$env:RUNNER_TEMP\rel"
+          gh release create $env:GITHUB_REF_NAME "$dir\WinRust.exe" "$dir\manifest.txt" "$dir\manifest.sig" --repo $env:GITHUB_REPOSITORY --title "WinRust $env:GITHUB_REF_NAME" --generate-notes
+          if ($LASTEXITCODE) { throw 'gh release create failed' }
