@@ -5,6 +5,8 @@
 Each item says how far it was checked: **tests** (unit tests), **built** (compiles, never run), **ran** (run by hand on a live system), **e2e** (full install/uninstall on a live system).
 
 ## Done
+### v0.9.1
+- **rust-explorer** (*clippy; checked on a live system before the fix*): the strip under the last row no longer shows the list's own column lines, and the Name column shrinks when the vertical scrollbar appears, so there is no horizontal scrollbar and Size is no longer cut off.
 ### v0.9.0
 - **Fork Nuked88** (*built in CI; not run on a live system*): automatic updates come from github.com/Nuked88/WinRust with the fork's own signing key; a `v*` tag builds, signs and publishes the release (`.github/workflows/release.yml`). The WinRust-update task is created again on recent Windows 11 builds (no LogonType for SYSTEM).
 - **Animations** (*clippy and pure tests; not run on a live system*): rust-settings gets page slide-in, a sliding navigation pill, fading hover, animated switches, smooth scrolling and an unfolding network adapter; rust-explorer gets smooth scrolling in both panes, fading hover and selection, a staggered entrance for each folder, sliding place and tab markers, and empty / loading states; topbar buttons fade in and out.

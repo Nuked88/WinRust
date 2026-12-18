@@ -250,6 +250,7 @@ thread_local! {
     static ROWFX: RefCell<HashMap<usize, (f32, f32, u64)>> = RefCell::new(HashMap::new()); // per row: hover 0..1, selection 0..1, last update
     static ENTER: Cell<Option<(u64, u64)>> = const { Cell::new(None) }; // a listing coming in: (ms of it shown so far, time of the last frame)
     static LIST_BUSY: Cell<bool> = const { Cell::new(false) }; // something in the list still moves: paint another frame
+    static FITTING: Cell<bool> = const { Cell::new(false) }; // fit_columns is resizing the list: its own WM_SIZE must not fit again
     static WHEEL: Cell<(i32, i32, bool)> = const { Cell::new((0, 0, false)) }; // the wheel: delta not yet a unit, units still to scroll, units are rows (else px)
     static RING_T: Cell<u64> = const { Cell::new(0) }; // when the busy ring of an empty list started (0: none shown)
 }
@@ -552,7 +553,17 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
         }
         CDDS_POSTPAINT => {
             // an empty folder says so instead of showing a blank list
-            if SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 0 { paint_empty(dc, &cr); } else { RING_T.set(0); }
+            let count = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
+            if count == 0 { paint_empty(dc, &cr); } else {
+                RING_T.set(0);
+                // below the last row the list draws its own background with column lines: cover it with ours
+                let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+                if SendMessageW(list, LVM_GETITEMRECT, (count - 1) as usize, &mut r as *mut _ as isize) != 0 && r.bottom < cr.bottom {
+                    let b = CreateSolidBrush(listbg());
+                    FillRect(dc, &rc(0, r.bottom.max(0), cr.right, cr.bottom), b);
+                    DeleteObject(b);
+                }
+            }
             if LIST_BUSY.get() { SetTimer(list, FX_TIMER, 16, None); } // the tick stops itself; a frame that still moves starts it again
             CDRF_DODEFAULT as isize
         }
@@ -647,12 +658,16 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     }
 }
 
-/// Name column takes what the other three leave, so the list never needs a horizontal scrollbar.
+/// Name column takes what the other three leave, so the list never needs a horizontal scrollbar. Also called from the
+/// list's own WM_SIZE: the vertical scrollbar coming or going changes the width without the window being resized.
 pub unsafe fn fit_columns(list: HWND) {
+    if FITTING.replace(true) { return; }
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (cr.right - rest).max(sc(200)) as isize);
+    let want = (cr.right - rest).max(sc(200));
+    if SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0) as i32 != want { SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, want as isize); }
+    FITTING.set(false);
 }
 
 /// This PC shows free and total space where a folder shows date and size.
@@ -696,6 +711,11 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         WM_TIMER if wp == FX_TIMER => { KillTimer(h, FX_TIMER); fx_tick(h); return 0; } // our frames, not the list's timers
         WM_TIMER if wp == WHEEL_TIMER => { wheel_tick(h); return 0; }
         WM_MOUSEWHEEL if wheel_glide(h, wp) => return 0,
+        WM_SIZE => {
+            let r = DefSubclassProc(h, m, wp, lp);
+            if SendMessageW(h, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize { fit_columns(h); }
+            return r;
+        }
         // the user takes over (keys, a click, the scrollbar): the glide stops. Not on WM_VSCROLL: the glide's own steps may send it
         WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN => wheel_stop(h),
         _ => {}
