@@ -47,6 +47,7 @@ mod rem; // reminders of the calendar
 mod island; // the Dynamic Island: a collapsible pill / notch at the top of the screen
 mod thumbs;
 mod fit;
+mod motion; // how app buttons fade in and out and where a dragged pin unpins: pure, tested on the host
 mod preview_material;
 mod wmi;
 mod grouping; // which windows share one taskbar button
@@ -423,7 +424,8 @@ impl Layout {
 
 #[derive(Clone, PartialEq, Eq)]
 enum DragButton { Pin(Vec<u16>), Window(isize) }
-struct ButtonDrag { button: DragButton, start_x: i32, start_y: i32, moved: bool, grab: i32, cur_x: i32 } // grab: where on the button it was taken
+// grab: where on the button it was taken; unpin: a pin pulled far enough off the bar that letting go unpins it (#6)
+struct ButtonDrag { button: DragButton, start_x: i32, start_y: i32, moved: bool, grab: i32, cur_x: i32, unpin: bool }
 thread_local! { static BUTTON_DRAG: RefCell<Option<ButtonDrag>> = const { RefCell::new(None) }; }
 // where each button was last drawn (x), so one that changed slot glides there instead of jumping (Windows-style reorder)
 thread_local! { static SLIDE: RefCell<Vec<(DragButton, f32)>> = const { RefCell::new(Vec::new()) }; }
@@ -855,8 +857,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             BUTTON_DRAG.with_borrow_mut(|d| if let Some(d) = d { d.cur_x = x; if (x - d.start_x).abs() >= sc(4) || (y - d.start_y).abs() >= sc(4) { d.moved = true; } });
             let moving = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| d.button.clone()));
             if let Some(from) = moving {
-                if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
-                hide_tip(hwnd);
+                // pulled off the bar a pin only shows that letting go unpins it; back on the bar it reorders again
+                if !drag_off(hwnd, x, y) {
+                    if let Some(to) = drag_target(hwnd, x, y) { reorder_buttons(from, to); }
+                }
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
@@ -892,7 +896,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if msg == WM_LBUTTONDOWN {
                 if let Some(button) = button_key(h) {
                     let grab = if vert() { 0 } else { (x - bar_layout(hwnd).btn_pos(h)).clamp(0, bar_layout(hwnd).bw) };
-                    BUTTON_DRAG.set(Some(ButtonDrag { button, start_x: x, start_y: y, moved: false, grab, cur_x: x }));
+                    BUTTON_DRAG.set(Some(ButtonDrag { button, start_x: x, start_y: y, moved: false, grab, cur_x: x, unpin: false }));
                     SetCapture(hwnd);
                     hide_tip(hwnd);
                     press(h);
@@ -920,7 +924,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(drag) = drag {
                 ReleaseCapture();
                 let target = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
-                if drag.moved {
+                if drag.moved && drag.unpin {
+                    hide_tip(hwnd);
+                    drop_unpin(&drag.button);
+                    save_button_order(); // where the drag moved the others before it left the bar
+                } else if drag.moved {
                     if let Some(to) = drag_target(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32) { reorder_buttons(drag.button, to); }
                     save_button_order();
                 } else if button_key(target).as_ref() == Some(&drag.button) {
@@ -929,7 +937,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 InvalidateRect(hwnd, null(), 0);
             }
         }
-        WM_CAPTURECHANGED => { if BUTTON_DRAG.take().is_some_and(|d| d.moved) { save_button_order(); } }
+        WM_CAPTURECHANGED => {
+            // the drag was taken away (another window grabbed the mouse): nothing is unpinned
+            if let Some(d) = BUTTON_DRAG.take() {
+                if d.unpin { hide_tip(hwnd); }
+                if d.moved { save_button_order(); }
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
         CALLBACK => {
             if wp == ABN_FULLSCREENAPP as usize {
                 fs_update(hwnd);

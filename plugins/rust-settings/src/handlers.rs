@@ -45,12 +45,13 @@ pub(super) unsafe fn on_mousemove(hwnd: HWND, lp: LPARAM) -> LRESULT {
             }
             return 0; // rows under an open list do not light up
         }
-        let changed = APP.with_borrow_mut(|a| {
+        let (changed, nav) = APP.with_borrow_mut(|a| {
             let side = a.dpi * SIDE / 96;
             let now = a.pages.get(a.page).and_then(|pg| (x >= side).then(|| row_at_scrolled(a, y)).flatten().filter(|&i| !matches!(pg.rows[i], Row::Info(..) | Row::Header(_) | Row::Arrange(_))));
-            std::mem::replace(&mut a.hover, now) != now
+            let nav = (x < side).then(|| row_at(y, a.dpi * NAV_TOP / 96, a.dpi * NAV_H / 96, a.pages.len())).flatten();
+            (std::mem::replace(&mut a.hover, now) != now, nav)
         });
-        if changed {
+        if anim::nav_hover(nav) | changed {
             InvalidateRect(hwnd, null(), 0);
         }
         0
@@ -77,6 +78,14 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
                 a.msg = None;
             }
         });
+        // the item or row under the button darkens while it is held
+        anim::press(APP.with_borrow(|a| {
+            if x < a.dpi * SIDE / 96 {
+                row_at(y, a.dpi * NAV_TOP / 96, a.dpi * NAV_H / 96, a.pages.len()).map(|i| anim::NAV + i as u64)
+            } else {
+                a.hover.filter(|&i| row_at_scrolled(a, y) == Some(i)).map(|i| anim::ROW + i as u64)
+            }
+        }));
         match click((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32, rc.right) {
             Some(Act::Do(Op::Radio)) => {
                 wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
@@ -126,7 +135,11 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
             }
             Some(Act::Wifi(n)) => wifi_click(hwnd, n),
             Some(Act::Adapter(name)) => {
-                EXPANDED.with_borrow_mut(|e| *e = if e.as_deref() == Some(name.as_str()) { None } else { Some(name) });
+                // its details unfold (the rows below move down to make room), or fold away and the gap closes
+                let closing = EXPANDED.with_borrow(|e| e.as_deref() == Some(name.as_str()));
+                let gone = APP.with_borrow(|a| a.pages.get(a.page).and_then(|pg| anim::details_of(&pg.rows, &name)).map_or(0, |d| d.1));
+                EXPANDED.with_borrow_mut(|e| *e = if closing { None } else { Some(name.clone()) });
+                anim::fold_start(name, !closing, gone);
                 refresh_page(hwnd);
             }
             None => {}

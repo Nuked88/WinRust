@@ -36,6 +36,7 @@ The taskbar replacement. `main.rs` holds types, shared state, the window procedu
 | `lang.rs` | the keyboard layout button |
 | `launch.rs` | starting our other programs and media keys. |
 | `link.rs` | Which network icon the bar shows: the connection in use, not just any adapter that happens to be connected. Pu |
+| `motion.rs` | how app buttons come and go: where a dragged pin is let go to unpin it (#6), fade-in and fade-out timing, fading a pixel toward the background (pure, tested) |
 | `notif.rs` | The notifications under the calendar (#126): Windows keeps them, UserNotificationListener reads and dismisses |
 | `options.rs` | the settings files and use counters. |
 | `paint.rs` | drawing the bar. |

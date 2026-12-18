@@ -218,7 +218,7 @@ pub(super) fn pick_geom(a: &App, cw: i32, ch: i32) -> Option<(RECT, usize, bool)
     let pk = a.pick.as_ref()?;
     let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
     let (cl, cr) = col(cw, a.dpi);
-    let scroll = a.scroll.min(max_scroll(a.pages.get(a.page).map_or(0, |pg| pg.rows.len()), ch * 96 / a.dpi.max(1)));
+    let scroll = anim::scroll_shown().min(max_scroll(a.pages.get(a.page).map_or(0, |pg| pg.rows.len()), ch * 96 / a.dpi.max(1)));
     let row_top = p(ROWS_TOP + ROW_H * pk.row as i32 - scroll);
     let n = pk.items.len().min(PICK_MAX);
     let (w, h) = (p(280).min(cr - cl), p(12 + PICK_ROW * n as i32));

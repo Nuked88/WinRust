@@ -12,7 +12,7 @@ pub(super) fn row_at_scrolled(a: &App, y: i32) -> Option<usize> {
         return None;
     }
     let rows = &a.pages.get(a.page)?.rows;
-    row_at(y + p(a.scroll), p(ROWS_TOP), p(ROW_H), rows.len())
+    row_at(y + p(anim::scroll_shown()), p(ROWS_TOP), p(ROW_H), rows.len()) // where the rows are on screen, also while gliding
 }
 
 pub(super) fn click(x: i32, y: i32, cw: i32) -> Option<Act> {
@@ -142,13 +142,16 @@ pub(super) unsafe fn refresh_page(hwnd: HWND) {
 pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
     unsafe {
         close_prompt(hwnd);
-        APP.with_borrow_mut(|a| {
+        let from = APP.with_borrow_mut(|a| {
             a.pick = None;
+            let from = a.page;
             (a.page, a.scroll, a.hover) = (i, 0, None);
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again
             }
+            from
         });
+        anim::page_changed(from, i); // the content slides in, the pill travels to the new item
         match i {
             NET_PAGE => {
                 wifi::scan();

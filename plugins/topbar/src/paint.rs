@@ -7,6 +7,124 @@ thread_local! {
     // the running-app mark's own colour per app, by exe path (lower case): "path\tRRGGBB" lines
     pub(super) static MARK_COLORS: RefCell<Option<HashMap<String, u32>>> = const { RefCell::new(None) };
     pub(super) static BG: Cell<(HDC, HBITMAP, u64)> = const { Cell::new((null_mut(), null_mut(), 0)) }; // cached background layer and its key
+    // where along the bar the button being dragged was last drawn, and its length: an unpinned one fades out there
+    static LIFTED: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    // a pin just dragged off the bar (#6): a copy of its icon (ours to destroy), where and how long, when it was let go
+    static GHOST: Cell<(HICON, i32, i32, u64)> = const { Cell::new((null_mut(), 0, 0, 0)) };
+    // when each app button was first seen, so that a new one fades in
+    static BORN: RefCell<Vec<(DragButton, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Hover key of the "letting go unpins it" look of a dragged pin: it eases in and out like a hover.
+const UNPIN_HV: i32 = -31;
+/// How much of a dragged pin still shows while letting go would unpin it.
+const UNPIN_KEEP: f32 = 0.4;
+
+/// Fades what was just drawn in a rectangle back toward the bar's background, in either kind of back buffer.
+pub(super) struct Fade<'a> {
+    bits: *mut u32, // the per-pixel-alpha DIB, null for an opaque bar
+    bg: &'a [u32],  // its background pixels (empty for an opaque bar)
+    bgdc: HDC,      // the background layer, for an opaque bar
+    w: i32,
+    h: i32,
+}
+
+impl Fade<'_> {
+    /// `keep` 1 = as drawn, 0 = only the background.
+    unsafe fn rect(&self, dc: HDC, r: RECT, keep: f32) {
+        if keep >= 1.0 {
+            return;
+        }
+        let (l, t, rt, b) = (r.left.max(0), r.top.max(0), r.right.min(self.w), r.bottom.min(self.h));
+        if rt <= l || b <= t {
+            return;
+        }
+        if self.bits.is_null() {
+            let sca = ((1.0 - keep.clamp(0.0, 1.0)) * 255.0).round() as u8;
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: sca, AlphaFormat: 0 };
+            AlphaBlend(dc, l, t, rt - l, b - t, self.bgdc, l, t, rt - l, b - t, blend);
+            return;
+        }
+        GdiFlush();
+        let px = std::slice::from_raw_parts_mut(self.bits, self.bg.len());
+        for y in t..b {
+            for x in l..rt {
+                let i = (y * self.w + x) as usize;
+                if let (Some(p), Some(&g)) = (px.get_mut(i), self.bg.get(i)) {
+                    *p = motion::fade_px(g, *p, keep);
+                }
+            }
+        }
+    }
+}
+
+/// A pin dragged off the bar is going away (#6): a copy of its icon fades out where the dragged button was last drawn.
+pub(super) unsafe fn vanish(icon: HICON) {
+    let (old, ..) = GHOST.get();
+    if !old.is_null() {
+        DestroyIcon(old);
+    }
+    let (at, len) = LIFTED.get();
+    GHOST.set((if icon.is_null() { null_mut() } else { CopyIcon(icon) }, at, len, now_ms()));
+}
+
+/// The fading copy of a pin just dragged off the bar; gone (and its icon freed) once it has faded out. `cell` makes the
+/// button's rectangle from where it starts along the bar and its length.
+unsafe fn paint_ghost(dc: HDC, fade: &Fade, cell: impl Fn(i32, i32) -> RECT) {
+    let (icon, at, len, t0) = GHOST.get();
+    if icon.is_null() {
+        return;
+    }
+    let p = motion::progress(t0, now_ms(), motion::VANISH_MS);
+    if p >= 1.0 {
+        DestroyIcon(icon);
+        GHOST.set((null_mut(), 0, 0, 0));
+        return;
+    }
+    BUSY.set(true);
+    let (r, e) = (cell(at, len), ease(p));
+    fill(dc, r, pal().hover, sc(8));
+    // shrinks as it fades, from the look it had under the pointer
+    let full = icon_px().min(r.right - r.left - sc(6)).min(r.bottom - r.top - sc(4));
+    let isz = (full as f32 * (1.0 - 0.35 * e)) as i32;
+    icon_contrast::draw(dc, (r.left + r.right - isz) / 2, (r.top + r.bottom - isz) / 2, icon, isz);
+    fade.rect(dc, r, UNPIN_KEEP * (1.0 - e));
+}
+
+/// 0..1 per button: how far it has faded in; a button seen for the first time starts at 0. A button whose key only
+/// changed (motion::carry_over) does not fade in again.
+unsafe fn appear(keys: &[Option<DragButton>]) -> Vec<f32> {
+    let now = now_ms();
+    let shown: Vec<DragButton> = keys.iter().flatten().cloned().collect();
+    BORN.with_borrow_mut(|born| {
+        motion::sync_births(born, &shown, now);
+        keys.iter()
+            .map(|k| {
+                let Some(&(_, t0)) = k.as_ref().and_then(|k| born.iter().find(|(b, _)| b == k)) else { return 1.0 };
+                let p = motion::progress(t0, now, motion::APPEAR_MS);
+                if p < 1.0 {
+                    BUSY.set(true);
+                }
+                ease(p)
+            })
+            .collect()
+    })
+}
+
+/// The mark on a dragged pin that letting go will unpin it: a small red disc with a minus at the top right corner of
+/// its button, growing in with `t`.
+unsafe fn unpin_badge(dc: HDC, r: RECT, t: f32) {
+    let d = (sc(14) as f32 * (0.6 + 0.4 * t)) as i32;
+    if d < 4 {
+        return;
+    }
+    let (right, top) = (r.right - sc(1), r.top + sc(1));
+    let disc = RECT { left: right - d, top, right, bottom: top + d };
+    fill(dc, RECT { left: disc.left - 1, top: disc.top - 1, right: disc.right + 1, bottom: disc.bottom + 1 }, pal().bg, d + 2);
+    fill(dc, disc, mix(pal().bg, BAD, t), d);
+    let (bw, bh) = (d / 2, sc(2).max(2));
+    let (cx, cy) = ((disc.left + disc.right) / 2, (disc.top + disc.bottom) / 2);
+    fill(dc, RECT { left: cx - bw / 2, top: cy - bh / 2, right: cx - bw / 2 + bw, bottom: cy - bh / 2 + bh }, mix(BAD, 0xFF_FF_FF, t), 0);
 }
 
 /// Fills `r` (right / bottom exclusive) in colour `c`; `rad` > 0 rounds the corners (rad = corner diameter), anti-aliased
@@ -193,7 +311,7 @@ pub(super) unsafe fn count_badge(dc: HDC, x: i32, y: i32, size: i32, label: &str
 
 /// The side bar: the same layout as the bottom one, run along the height (top to bottom: gear, search, Start, pins and windows,
 /// tray, system, clock), icons only.
-pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
+pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4], fade: &Fade) {
     let [f_txt, f_small, f_glyph, f_bold] = fonts;
     let l = layout(cr.bottom);
     let fg = GetForegroundWindow();
@@ -203,13 +321,23 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let hot = HOT.get();
     let active_bg = mix(pal().active, pal().accent, 0.12);
     let cell = |y: i32, len: i32| RECT { left: lft, top: y, right: rgt, bottom: y + len };
+    // a side bar does not lift the dragged button off its slot: pulled off the bar a pin only fades there (#6)
+    let unpinning = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved && d.unpin).map(|d| d.button.clone()));
+    let off = hv(UNPIN_HV, unpinning.is_some());
 
+    paint_ghost(dc, fade, cell);
     paint_lead(dc, &l, hot, f_glyph, cell);
 
     BTNS.with_borrow(|btns| {
+        let keys: Vec<Option<DragButton>> = btns.iter().take(PRIMARY_N.get()).enumerate().map(|(i, b)| if i == 0 { None } else { key_for_button(b) }).collect();
+        let born = appear(&keys);
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate() {
             let y = l.btn_pos(i as i32);
             let r = cell(y, l.bw);
+            let lifted = unpinning.is_some() && keys[i] == unpinning;
+            if lifted {
+                LIFTED.set((y, l.bw));
+            }
             let mid = y + l.bw / 2;
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w))); // flashing: lit until it is activated
@@ -246,6 +374,10 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
                 let px = if left { sc(1) } else { cr.right - sc(4) };
                 app_mark(dc, RECT { left: px, top: mid - pl / 2, right: px + sc(3), bottom: mid + pl / 2 }, l.bw, &b.wins, col, act || att, true);
+            }
+            fade.rect(dc, r, if lifted { 1.0 - (1.0 - UNPIN_KEEP) * off } else { born[i] });
+            if lifted && off > 0.01 {
+                unpin_badge(dc, r, off);
             }
         }
     });
@@ -476,8 +608,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let (bmp, bits) = back_buffer(wdc, cr.right, h, alpha < 255);
     let old = SelectObject(dc, bmp);
     // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-    BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+    let bgdc = bg_layer(wdc, cr);
+    BitBlt(dc, 0, 0, cr.right, h, bgdc, 0, 0, SRCCOPY);
     let bg = background(bits, cr.right, h);
+    let fade = Fade { bits, bg: &bg, bgdc, w: cr.right, h };
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
@@ -485,7 +619,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     'horiz: {
 
     if vert() {
-        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold]);
+        paint_vert(dc, cr, [f_txt, f_small, f_glyph, f_bold], &fade);
         break 'horiz;
     }
     let l = layout(cr.right);
@@ -494,10 +628,13 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let mid = (top + bot) / 2;
     let cell = |x: i32, w: i32| RECT { left: x, top, right: x + w, bottom: bot };
     // a button being dragged follows the pointer (drawn last, on top); the others glide to their slots
-    let dragging = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| (d.button.clone(), d.cur_x - d.grab)));
+    let dragging = BUTTON_DRAG.with_borrow(|d| d.as_ref().filter(|d| d.moved).map(|d| (d.button.clone(), d.cur_x - d.grab, d.unpin)));
     let hot = if dragging.is_some() { -1 } else { HOT.get() };
     let active_bg = mix(pal().active, pal().accent, 0.12); // the focused app's button: a hint of the accent, not plain grey
+    // a pin pulled off the bar fades and gets a red minus: letting go there unpins it (#6)
+    let off = hv(UNPIN_HV, dragging.as_ref().is_some_and(|d| d.2));
 
+    paint_ghost(dc, &fade, cell);
     paint_lead(dc, &l, hot, f_glyph, cell);
 
     // Start, pinned apps, open windows (center)
@@ -505,19 +642,24 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     BTNS.with_borrow(|btns| {
         let n = btns.len().min(PRIMARY_N.get());
         let keys: Vec<Option<DragButton>> = (0..n).map(|i| if i == 0 { None } else { key_for_button(&btns[i]) }).collect();
+        // a button whose key changed (a pin with open windows unpinned) glides on from where it was instead of jumping
+        SLIDE.with_borrow_mut(|v| motion::carry_over(v, &keys.iter().flatten().cloned().collect::<Vec<_>>()));
+        let born = appear(&keys);
         let mut order: Vec<usize> = (0..n).collect();
-        if let Some((d, _)) = &dragging {
-            if let Some(p) = keys.iter().position(|k| k.as_ref() == Some(d)) { order.remove(p); order.push(p); }
+        if let Some((d, _, unpin)) = &dragging {
+            // on top while it moves things around; under the others while it is on its way out
+            if let Some(p) = keys.iter().position(|k| k.as_ref() == Some(d)) { order.remove(p); if *unpin { order.insert(0, p) } else { order.push(p) } }
         }
         for i in order {
             let b = &btns[i];
-            let lifted = dragging.as_ref().is_some_and(|(d, _)| keys[i].as_ref() == Some(d));
+            let lifted = dragging.as_ref().is_some_and(|(d, ..)| keys[i].as_ref() == Some(d));
+            let bw = l.btn_width(i as i32);
             let x = if lifted {
-                let x = dragging.as_ref().map_or(0, |d| d.1).clamp(l.x0, (l.apps.0 - l.bw).max(l.x0));
+                let x = dragging.as_ref().map_or(0, |d| d.1).clamp(l.x0, (l.apps.0 - bw).max(l.x0));
                 SLIDE.with_borrow_mut(|v| if let Some(e) = v.iter_mut().find(|(k, _)| Some(k) == keys[i].as_ref()) { e.1 = x as f32 }); // dropping glides from here
+                LIFTED.set((x, bw));
                 x
             } else if i == 0 { l.btn_pos(0) } else { slide_x(&keys[i], l.btn_pos(i as i32)) };
-            let bw = l.btn_width(i as i32);
             let r = RECT { left: x, top, right: x + bw, bottom: bot };
             let labeled = show_labels() && i > 0 && !b.wins.is_empty() && bw > l.bw + sc(16);
             let act = b.wins.contains(&fg);
@@ -575,6 +717,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         fill(dc, RECT { left: x + (bw + pw) / 2 + sc(2), top: py, right: x + (bw + pw) / 2 + sc(5), bottom: py + sc(3) }, col, sc(3));
                     }
                 }
+            }
+            // a new button fades in; a pin pulled off the bar fades toward the gone look and gets its red minus
+            fade.rect(dc, r, if lifted { 1.0 - (1.0 - UNPIN_KEEP) * off } else { born[i] });
+            if lifted && off > 0.01 {
+                unpin_badge(dc, r, off);
             }
         }
         SLIDE.with_borrow_mut(|v| v.retain(|(k, _)| keys.iter().any(|x| x.as_ref() == Some(k)))); // closed windows leave no entry

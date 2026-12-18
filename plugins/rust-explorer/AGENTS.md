@@ -5,6 +5,7 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 | File under `src/` | What |
 |---|---|
 | `actions.rs` | open, new, rename, paste, properties and ZIP handling. |
+| `anim.rs` | motion (pure, tested): easing, hover / selection glides, the panes' smooth scroll and sliding markers, the wheel's frames, the rows' cascade into a new listing, the busy ring. Timers run only while something moves. |
 | `desk_alpha.rs` | Unified Windows 11-style desktop compositor for rust-explorer --desktop. Replaces LWA_COLORKEY with 32-bit pre |
 | `desk_icons.rs` | High-DPI desktop shell icon extraction (SHIL_LARGE / EXTRALARGE / JUMBO with GDI+ bicubic scaling) and translu |
 | `desk_metrics.rs` | Desktop icon metrics: the icon size, the grid cell and the label font, in DIP. |
@@ -26,5 +27,5 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 | `recycle.rs` | rust-explorer --bin: the Recycle Bin window. It reads the bin itself ($Recycle.Bin\<user SID>\$I* on every loc |
 | `shellwin.rs` | Makes the file manager findable as a shell window, so `SHOpenFolderAndSelectItems` ("Show in folder" in browse |
 | `startup.rs` | the command line and handing a folder to an open window. |
-| `ui.rs` | the look of the window: tabs, toolbar, address pill, status line, the themed file list |
+| `ui.rs` | the look of the window: tabs, toolbar, address pill, status line, the themed file list and its motion, the empty-folder state |
 | `zipx.rs` | Our own ZIP: CRC-32, inflate, deflate (LZ77 + dynamic Huffman) and the container with ZIP64. No crates. shortc |

@@ -69,6 +69,7 @@ pub(super) fn search(h: HWND, q: &str) {
     let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
     list_view(list, false);
     reset_thumbs();
+    ui::list_enter(); // the hits cascade in like a folder's rows
     put(list, LVM_DELETEALLITEMS, 0, 0);
     put(list, LVM_SETITEMCOUNT, n, 0);
 }

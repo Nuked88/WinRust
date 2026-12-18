@@ -406,6 +406,44 @@ pub(super) unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButto
     slot.and_then(button_key)
 }
 
+/// While a button is dragged (#6): whether it is a pin pulled far enough off the bar that letting go unpins it. The
+/// painter reads it from BUTTON_DRAG; crossing into that zone says in a tip what letting go will do. Windows that are
+/// not pinned never get there: their drag only reorders.
+pub(super) unsafe fn drag_off(hwnd: HWND, x: i32, y: i32) -> bool {
+    let mut cr: RECT = zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let (across, thick) = if vert() { (x, cr.right) } else { (y, cr.bottom) };
+    let zone = motion::unpin_zone(across, thick, sc(motion::UNPIN_MARGIN));
+    let (off, was) = BUTTON_DRAG.with_borrow_mut(|d| match d {
+        Some(d) => {
+            let was = d.unpin;
+            d.unpin = zone && matches!(d.button, DragButton::Pin(_));
+            (d.unpin, was)
+        }
+        None => (false, false),
+    });
+    if !off {
+        hide_tip(hwnd);
+    } else if !was {
+        let (cx, cy) = cursor();
+        show_tip(t!("Отпустите, чтобы открепить", "Release to unpin", ja: "離すと固定を外します", pt: "Solte para desafixar", zh: "松开以取消固定", es: "Suelta para desanclar", de: "Loslassen zum Lösen", fr: "Relâchez pour désépingler", tr: "Kaldırmak için bırakın", tw: "放開以取消釘選", ko: "놓으면 고정 해제").into(), if vert() { cy } else { cx });
+    }
+    off
+}
+
+/// A pin let go off the bar: unpinned the way "Unpin from the bar" in its menu does it. With no window open its button
+/// goes away, so a copy of it fades out where it was dropped; with windows it stays as a plain window button.
+pub(super) unsafe fn drop_unpin(button: &DragButton) {
+    let DragButton::Pin(lnk) = button else { return };
+    // by path, not by index: PINS may have changed during the drag
+    let Some(i) = PINS.with_borrow(|p| p.iter().position(|x| x.lnk == *lnk)) else { return };
+    if BTNS.with_borrow(|b| b.iter().any(|b| b.pin == Some(i) && b.wins.is_empty())) {
+        vanish(PINS.with_borrow(|p| p[i].icon));
+    }
+    unpin(i);
+    refresh_buttons(); // the buttons hold indices into PINS: a stale one would index past the end on the next paint
+}
+
 /// The button under `axis`: button i sits in slot i + `lead` from x0 (Layout::btn_pos); Start (0) is never a target.
 pub(super) fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, lead: i32) -> Option<i32> {
     if count <= 1 || bw <= 0 || gap < 0 || axis < x0 || axis >= apps_left { return None; }

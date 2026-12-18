@@ -36,6 +36,8 @@ mod rows;
 mod draw;
 mod input;
 mod prompts;
+mod motion;
+mod anim;
 use labels::*;
 use rows::*;
 use draw::*;
@@ -414,6 +416,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 0
             }
+            WM_TIMER if wp == anim::FRAME => {
+                if IsIconic(hwnd) != 0 {
+                    KillTimer(hwnd, anim::FRAME); // a minimized window gets no paint that could stop it; restoring repaints
+                } else {
+                    InvalidateRect(hwnd, null(), 0); // the next frame of an animation; the painter stops the timer at rest
+                }
+                0
+            }
             WM_TIMER if wp == 4 => {
                 if APP.with_borrow(|a| a.pick.as_ref().is_none_or(|pk| pk.t0.elapsed().as_millis() > 220)) {
                     KillTimer(hwnd, 4);
@@ -434,7 +444,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_MOUSEWHEEL => {
-                clamp_scroll(hwnd, -((wp >> 16) as i16 as i32) / 120 * ROW_H);
+                // a row per notch, glided to by the painter; a precision touchpad's small steps add up instead of vanishing
+                clamp_scroll(hwnd, -((wp >> 16) as i16 as i32) * ROW_H / 120);
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
@@ -464,15 +475,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 0
             }
-            WM_MOUSEMOVE => on_mousemove(hwnd, lp),
+            WM_MOUSEMOVE => {
+                if wp & 1 == 0 && anim::release() {
+                    InvalidateRect(hwnd, null(), 0); // MK_LBUTTON is up: the button was let go outside the window (or in a message box)
+                }
+                on_mousemove(hwnd, lp)
+            }
             WM_MOUSELEAVE => {
-                if APP.with_borrow_mut(|a| a.hover.take().is_some()) {
+                let nav = anim::nav_hover(None) | anim::release();
+                if APP.with_borrow_mut(|a| a.hover.take().is_some()) || nav {
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
             }
             WM_LBUTTONUP => {
                 ReleaseCapture();
+                if anim::release() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 let dropped = APP.with_borrow_mut(|a| {
                     a.drag = None;
                     a.arr.take().map(|d| (d, a.layout.clone()))

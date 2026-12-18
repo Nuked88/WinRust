@@ -5,6 +5,11 @@
 Each item says how far it was checked: **tests** (unit tests), **built** (compiles, never run), **ran** (run by hand on a live system), **e2e** (full install/uninstall on a live system).
 
 ## Done
+### v0.9.0
+- **Fork Nuked88** (*built in CI; not run on a live system*): automatic updates come from github.com/Nuked88/WinRust with the fork's own signing key; a `v*` tag builds, signs and publishes the release (`.github/workflows/release.yml`). The WinRust-update task is created again on recent Windows 11 builds (no LogonType for SYSTEM).
+- **Animations** (*clippy and pure tests; not run on a live system*): rust-settings gets page slide-in, a sliding navigation pill, fading hover, animated switches, smooth scrolling and an unfolding network adapter; rust-explorer gets smooth scrolling in both panes, fading hover and selection, a staggered entrance for each folder, sliding place and tab markers, and empty / loading states; topbar buttons fade in and out.
+- **topbar: unpin by dragging a button off the bar** (#6): drag a pin away from the bar until it fades with a red minus, release to unpin.
+- **rust-settings**: uninstalling asks first and the list can be searched; Network can set a fixed IP, DNS or DHCP and opens the classic Network Connections panel. **topbar**: pins keep their arguments (#79). **rust-explorer**: Network place and a left-pane scrollbar (#75).
 
 ### v0.8.4
 
@@ -116,12 +121,9 @@ emoved.txt`. `purge.exe` lists, `--ask` asks for YES (the bar's right-click menu
 ## Next (in order)
 0. **Scripted shell customization** (#39, Windhawk-style): the mod store with command and script mods is in (see above). Next: script functions for the bar, Start panel and file manager; needs a sandbox and a stable API of the shell parts first.
 0. **Phones in rust-explorer, the rest** (#2): browsing a phone and opening its files work (#19, through the shell), and the left pane's right-click menu ejects a drive. Copying to and from a phone is in (#160). Missing: moving (cut pastes a copy), a live test of delete and drag and drop, and a tray icon for safe removal (the bar's menu has it).
-0. **Unpin by dragging a button off the bar** (#6): reordering by dragging is in (#73); dragging a pin off the bar to unpin it is not.
 0. **Windows 98 / 7 themes, the rest** (#101): the colours, corners and font are in; the 3D raised / sunken bevels and etched separators are not drawn yet.
 0. **Win+.** (#65): the emoji panel without Explorer (Win+V has our own clipboard history now). A Windows shell feature, so it needs our own panel.
-0. **topbar: pins keep their arguments** (#79): pinning a running app drops its arguments, so browser profiles collapse into one pin; and a choice of window when an app has several. A pull request is welcome.
 0. **topbar: Snap Assist** (#78): a bigger drop zone, a drag preview and the Windows 11 suggestions step for window snapping. A pull request is welcome.
-0. **rust-explorer: Network and a scrollbar** (#75): a Network entry (shares, computers) and a visible scrollbar for long lists in the left pane (it scrolls with the wheel).
 1. **Test on a clean Windows 11 VM**: install, uninstall, rollback, reboot, for each plugin. Nothing has been checked on another machine yet.
 2. **One undo journal for every plugin**: each change (registry value, service, file) written as "before → after" before it is made; uninstall and rollback replay it backwards. Replaces the hand-written uninstall of each plugin. Needs step 1 first, and a migration for installs made by the current version.
 3. **Registry through the Win32 API** (`RegGetValueW`/`RegSetValueExW`) instead of running `reg.exe` and parsing its output: debloat and rs-shell are done (`common::reg`, `common::svc`), the installer (`src/install/`) still runs `reg.exe` and `sc.exe`.

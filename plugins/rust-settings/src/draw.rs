@@ -46,10 +46,36 @@ pub(super) unsafe fn shape(dc: HDC, r: RECT, color: u32, d: i32) {
         GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
         GdipClosePathFigure(path);
         let mut br = null_mut();
-        GdipCreateSolidFill(0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255), &mut br);
+        GdipCreateSolidFill(argb(color), &mut br);
         GdipFillPath(g, br as *mut GpBrush, path);
         GdipDeleteBrush(br as *mut GpBrush);
         GdipDeletePath(path);
+        GdipDeleteGraphics(g);
+    }
+}
+
+/// A GDI colour (0x00BBGGRR) as an opaque GDI+ one (0xAARRGGBB).
+fn argb(color: u32) -> u32 {
+    0xFF00_0000 | (color & 255) << 16 | (color >> 8 & 255) << 8 | (color >> 16 & 255)
+}
+
+/// An arc of the circle inside `r`, `width` px thick with round ends, from `start` degrees (clockwise from 3 o'clock) over
+/// `sweep` degrees: the "working" ring.
+pub(super) unsafe fn ring(dc: HDC, r: RECT, color: u32, width: f32, start: f32, sweep: f32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    unsafe {
+        let mut g = null_mut();
+        if GdipCreateFromHDC(dc, &mut g) != Ok {
+            return;
+        }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let mut pen = null_mut();
+        GdipCreatePen1(argb(color), width, UnitPixel, &mut pen);
+        GdipSetPenStartCap(pen, LineCapRound);
+        GdipSetPenEndCap(pen, LineCapRound);
+        let h = width / 2.0;
+        GdipDrawArc(g, pen, r.left as f32 + h, r.top as f32 + h, (r.right - r.left) as f32 - width, (r.bottom - r.top) as f32 - width, start, sweep);
+        GdipDeletePen(pen);
         GdipDeleteGraphics(g);
     }
 }
@@ -110,7 +136,7 @@ pub(super) fn arr_box(a: &App, cw: i32) -> Option<RECT> {
     let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
     let i = a.pages.get(a.page)?.rows.iter().position(|r| matches!(r, Row::Arrange(0)))?;
     let (cl, cr) = col(cw, a.dpi);
-    let top = p(ROWS_TOP + ROW_H * i as i32 - a.scroll);
+    let top = p(ROWS_TOP + ROW_H * i as i32 - anim::scroll_shown());
     Some(RECT { left: cl + p(16), top: top + p(10), right: cr - p(16), bottom: top + p(ROW_H * 4) - p(10) })
 }
 
@@ -151,6 +177,7 @@ pub(super) fn refresh_fonts() {
 pub(super) unsafe fn paint(hwnd: HWND) {
     unsafe {
         refresh_fonts();
+        anim::begin_frame();
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
         let mut rc: RECT = std::mem::zeroed();
@@ -164,16 +191,18 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             let rd = |v: i32| if t.square { 0 } else { p(v) };
             let inset = |r: RECT, n: i32| RECT { left: r.left + n, top: r.top + n, right: r.right - n, bottom: r.bottom - n };
             let [body, title, icon, small, section, icon_s] = a.fonts;
-            // a switch at the right end of `inner`: None is drawn disabled
-            let switch = |inner: RECT, r: RECT, on: Option<bool>| {
+            // a switch at the right end of `inner`: None is drawn disabled. Its knob glides across while the track takes the
+            // accent colour; `pr` (the row held down) stretches the knob a little, as Windows 11 does
+            let switch = |inner: RECT, r: RECT, on: Option<bool>, key: u64, pr: f32| {
                 let (w, h) = (p(42), p(24));
                 let (l, tp) = (inner.right - w, r.top + (r.bottom - r.top - h) / 2);
-                let lit = on == Some(true);
-                let track = if lit { t.accent } else if on.is_none() { mix(t.card, t.off, 0.5) } else { t.off };
+                let v = anim::knob(key, on == Some(true));
+                let track = if on.is_none() { mix(t.card, t.off, 0.5) } else { mix(t.off, t.accent, v) };
                 shape(mem, RECT { left: l, top: tp, right: l + w, bottom: tp + h }, track, rd(h));
                 let k = h - p(4);
-                let kx = if lit { l + w - k - p(2) } else { l + p(2) };
-                shape(mem, RECT { left: kx, top: tp + p(2), right: kx + k, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
+                let kw = k + (p(6) as f32 * pr) as i32;
+                let kx = l + p(2) + ((w - p(4) - kw) as f32 * v).round() as i32;
+                shape(mem, RECT { left: kx, top: tp + p(2), right: kx + kw, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
             };
             shape(mem, rc, t.bg, 0);
             // sidebar: one surface with the title bar, a hairline to the content
@@ -183,39 +212,64 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             for (i, pg) in a.pages.iter().enumerate() {
                 let r = RECT { left: p(10), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
                 let sel = i == a.page;
-                if sel {
-                    shape(mem, r, t.sel, rd(8));
+                // the selection moves over in a cross-fade, hover fades in and out, a held item darkens and its tile squeezes
+                let (sv, hv, pr) = (anim::hover(anim::NAV_SEL + i as u64, sel), anim::hover(anim::NAV + i as u64, anim::nav_hovered() == Some(i)), anim::pressed(anim::NAV + i as u64));
+                let lit = sv.max(hv * 0.6);
+                if lit > 0.01 || pr > 0.01 {
+                    shape(mem, r, mix(mix(t.side, t.sel, lit), 0, 0.08 * pr), rd(8));
                 }
                 let (glyph, tile) = ICONS.get(i).copied().unwrap_or(("", t.dim));
-                let s = p(26);
-                let tr = RECT { left: r.left + p(8), top: (r.top + r.bottom - s) / 2, right: r.left + p(8) + s, bottom: (r.top + r.bottom + s) / 2 };
+                let s = p(26) - (p(3) as f32 * pr).round() as i32;
+                let (cx, cy) = (r.left + p(8) + p(13), (r.top + r.bottom) / 2); // the tile squeezes around its centre
+                let tr = RECT { left: cx - s / 2, top: cy - s / 2, right: cx - s / 2 + s, bottom: cy - s / 2 + s };
                 if t.square {
-                    text(mem, icon_s, glyph, tr, if sel { t.accent } else { t.dim }, DT_CENTER);
+                    text(mem, icon_s, glyph, tr, mix(t.dim, t.accent, sv), DT_CENTER);
                 } else {
                     shape(mem, tr, tile, p(14));
                     text(mem, icon_s, glyph, tr, rgb(255, 255, 255), DT_CENTER);
                 }
-                text(mem, body, &pg.title, RECT { left: tr.right + p(12), ..r }, if sel { t.fg } else { mix(t.dim, t.fg, 0.55) }, DT_LEFT);
+                text(mem, body, &pg.title, RECT { left: r.left + p(8) + p(26) + p(12), ..r }, mix(mix(t.dim, t.fg, 0.55), t.fg, sv.max(hv)), DT_LEFT);
             }
+            // the accent pill beside the selected item glides to a newly chosen one, stretching on the way
+            let (pt, pb) = anim::pill_span(a.page);
+            let py = |u: f32| p(NAV_TOP) + (u * p(NAV_H) as f32).round() as i32 - p(1);
+            shape(mem, RECT { left: p(10), top: py(pt), right: p(13), bottom: py(pb) }, t.accent, rd(3));
             let Some(pg) = a.pages.get(a.page) else { return };
             let (cl, cr) = col(cw, a.dpi);
-            text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18), right: cr, bottom: p(70) }, t.fg, DT_LEFT);
+            // a new page slides up a few px and fades in over the empty background
+            let (dy, op) = motion::slide_in(p(14), anim::page_k());
+            let fade = (op < 1.0).then(|| anim::Fade::begin(mem, RECT { left: p(SIDE) + 1, top: 0, right: cw, bottom: ch }));
+            text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18) + dy, right: cr, bottom: p(70) + dy }, t.fg, DT_LEFT);
             // rows scroll under the title: nothing is drawn above their top edge
             let saved = SaveDC(mem);
             IntersectClipRect(mem, p(SIDE) + 1, p(ROWS_TOP - 8), cw, ch);
-            let scroll = a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1)));
+            // the wheel sets where the rows go, the shown position glides there
+            let scroll = anim::scroll_step(a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1))));
+            let fold = anim::fold_now(&pg.rows, p(ROW_H));
             let n = pg.rows.len();
             let is_head = |i: usize| matches!(pg.rows.get(i), Some(Row::Header(_)));
             for (i, row) in pg.rows.iter().enumerate() {
-                let y = p(ROWS_TOP + ROW_H * i as i32 - scroll);
+                // an adapter unfolding: its details are uncovered from the top while the rows below move down to make room
+                // (folding: the rows below close the gap the details left)
+                let (shift, reveal) = match fold {
+                    Some((fi, nd, s)) if i > fi + nd => (s, None),
+                    Some((fi, nd, s)) if i > fi => (0, Some(p(ROWS_TOP + ROW_H * (fi as i32 + 1) - scroll) + dy + p(ROW_H) * nd as i32 + s)),
+                    _ => (0, None),
+                };
+                let y = p(ROWS_TOP + ROW_H * i as i32 - scroll) + dy + shift;
                 let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
-                if r.bottom < 0 || r.top > ch {
+                if r.bottom < 0 || r.top > ch || reveal.is_some_and(|b| r.top >= b) {
                     continue;
                 }
                 if let Row::Header(s) = row {
                     text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
                     continue;
                 }
+                let clip = reveal.map(|b| {
+                    let sv = SaveDC(mem);
+                    IntersectClipRect(mem, 0, 0, cw, b);
+                    sv
+                });
                 // grouped card: rounded at the top of a group and at its bottom, hairlines between its rows
                 let (first, last) = (i == 0 || is_head(i - 1), i + 1 == n || is_head(i + 1));
                 // each row paints only its own slot: a rounded half where the group starts or ends, a square half elsewhere
@@ -231,28 +285,30 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 if !first {
                     shape(mem, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0);
                 }
-                if a.hover == Some(i) {
-                    shape(mem, inset(r, p(4)), t.hover, rd(9) * 2);
+                // hover fades in and out; held down the highlight darkens a little
+                let (hv, pr) = (anim::hover(anim::ROW + i as u64, a.hover == Some(i)), anim::pressed(anim::ROW + i as u64));
+                if hv > 0.01 || pr > 0.01 {
+                    shape(mem, inset(r, p(4)), mix(mix(t.card, t.hover, hv), 0, 0.07 * pr), rd(9) * 2);
                 }
                 let inner = RECT { left: r.left + p(16), right: r.right - p(16), ..r };
                 match row {
                     Row::Header(_) => {}
                     Row::Menu(e) => {
                         text(mem, body, &e.name, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
-                        switch(inner, r, Some(e.on));
+                        switch(inner, r, Some(e.on), anim::switch_key(&e.clsid), pr);
                     }
-                    Row::Optional(_, title, on) => {
+                    Row::Optional(id, title, on) => {
                         text(mem, body, title, RECT { right: inner.right - p(60), ..inner }, t.fg, DT_LEFT);
-                        switch(inner, r, Some(*on));
+                        switch(inner, r, Some(*on), anim::switch_key(id), pr);
                     }
                     Row::Toggle { label, key, name, on_when, default } => {
                         text(mem, body, label, inner, t.fg, DT_LEFT);
-                        switch(inner, r, Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default)));
+                        switch(inner, r, Some(is_on(sys::dword(HKEY_CURRENT_USER, key, name), *on_when, *default)), anim::switch_key(label), pr);
                     }
                     Row::Switch(label, value, _) => {
                         let v = value();
                         text(mem, body, label, inner, if v.is_some() { t.fg } else { t.dim }, DT_LEFT);
-                        switch(inner, r, v);
+                        switch(inner, r, v, anim::switch_key(label), pr);
                     }
                     Row::Info(label, value) => {
                         // the label keeps what it needs (up to half the row), the value gets the rest
@@ -311,7 +367,12 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         text(mem, body, &nw.ssid, RECT { left: tl, top: r.top + p(7), right: inner.right - p(52), bottom: r.top + p(29) }, t.fg, DT_LEFT);
                         let sub = if busy { t!("Подключение…", "Connecting…", ja: "接続中…", pt: "Conectando…", zh: "正在连接…", es: "Conectando…", de: "Verbindung wird hergestellt …", fr: "Connexion…", tr: "Bağlanıyor…", tw: "正在連線…").into() } else { note.clone() };
                         text(mem, small, &sub, RECT { left: tl, top: r.top + p(27), right: inner.right - p(52), bottom: r.bottom - p(7) }, if busy || nw.connected { t.accent } else { t.dim }, DT_LEFT);
-                        if nw.connected {
+                        if busy {
+                            // the Windows "working" ring while the connection is being made
+                            let (a0, sweep) = anim::spin();
+                            let (s, cy) = (p(16), (r.top + r.bottom) / 2);
+                            ring(mem, RECT { left: inner.right - s, top: cy - s / 2, right: inner.right, bottom: cy + s / 2 }, t.accent, p(2) as f32, a0, sweep);
+                        } else if nw.connected {
                             text(mem, icon_s, "\u{E73E}", inner, t.accent, DT_RIGHT);
                         } else if nw.sec.is_none_or(|s| s.needs_key()) && nw.profile.is_none() {
                             text(mem, icon_s, "\u{E72E}", inner, t.dim, DT_RIGHT);
@@ -373,17 +434,34 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         let x = l + ((rt - l) as f32 * v.unwrap_or(0.0)) as i32;
                         shape(mem, RECT { left: l, top: cy - h / 2, right: x, bottom: cy + h / 2 }, t.accent, rd(h));
                         if v.is_some() {
+                            // the Windows 11 thumb: a ring around an accent dot that grows under the pointer and shrinks while dragged
+                            let face = if winrust_common::style::style().light() { rgb(255, 255, 255) } else { mix(t.card, rgb(255, 255, 255), 0.2) };
                             shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
-                            shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, rgb(255, 255, 255), rd(20));
+                            shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, face, rd(20));
+                            let d = (p(5) as f32 + p(2) as f32 * hv - p(2) as f32 * pr).round() as i32;
+                            shape(mem, RECT { left: x - d, top: cy - d, right: x + d, bottom: cy + d }, t.accent, rd(d * 2));
                         }
                         let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
                         text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
                     }
                 }
+                if let Some(sv) = clip {
+                    RestoreDC(mem, sv);
+                }
             }
             RestoreDC(mem, saved);
+            if let Some(f) = fade {
+                f.end(mem, op);
+            }
             // the floating bar at the bottom: a display change to confirm, a prompt, or a Wi-Fi message
             let (r, e) = bar(cw, ch, a.dpi);
+            // it rises a little and fades in when it appears (not a prompt: its text field is a window of its own and stays put)
+            let shows = a.pending > 0 || a.prompt.is_some() || a.msg.is_some();
+            let bk = anim::bar_k(shows);
+            let bk = if a.prompt.is_some() { 1.0 } else { bk };
+            let (lift, bop) = motion::slide_in(p(12), bk);
+            let r = RECT { top: r.top + lift, bottom: r.bottom + lift, ..r };
+            let bfade = (shows && bop < 1.0).then(|| anim::Fade::begin(mem, RECT { left: r.left - p(4), top: r.top - p(4), right: r.right + p(4), bottom: r.bottom + p(4) }));
             let rad = rd(14) * 2;
             if a.pending > 0 {
                 shape(mem, r, t.accent, rad);
@@ -419,6 +497,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let cy = (r.top + r.bottom) / 2;
                 shape(mem, RECT { left: r.left + p(18), top: cy - dot / 2, right: r.left + p(18) + dot, bottom: cy + dot / 2 }, if a.connecting.is_some() { t.accent } else { t.dim }, rd(dot));
                 text(mem, body, m, RECT { left: r.left + p(36), right: r.right - p(18), ..r }, t.fg, DT_LEFT);
+            }
+            if let Some(f) = bfade {
+                f.end(mem, bop);
             }
             // the open drop-down list: unfolds away from its row, items fade in, the current value has a check mark
             if let (Some((pr, n, down)), Some(pk)) = (pick_geom(a, cw, ch), a.pick.as_ref()) {
@@ -462,6 +543,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         DeleteObject(bmp as _);
         DeleteDC(mem);
         EndPaint(hwnd, &ps);
+        anim::end_frame(hwnd);
     }
 }
 

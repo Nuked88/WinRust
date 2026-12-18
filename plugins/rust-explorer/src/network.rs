@@ -107,10 +107,15 @@ pub fn icon(dir: &Path) -> i32 {
     if unsafe { SHGetStockIconInfo(id, SHGSI_SYSICONINDEX, &mut si) } >= 0 { si.iSysImageIndex } else { -1 }
 }
 
+/// Still asking for the rows of `dir` with none to show yet: the empty list shows a busy ring.
+pub fn loading(dir: &Path) -> bool {
+    key(dir).is_some_and(|key| PENDING.lock().unwrap().contains(&key) && CACHE.lock().unwrap().get(&key).is_none_or(|l| l.rows.is_empty()))
+}
+
 /// The status line while the list is empty: still asking, or nothing found (and why that may be).
 pub fn status(dir: &Path) -> Option<String> {
     let key = key(dir)?;
-    if PENDING.lock().unwrap().contains(&key) && CACHE.lock().unwrap().get(&key).is_none_or(|l| l.rows.is_empty()) {
+    if loading(dir) {
         return Some(if is_network(dir) {
             t!("Поиск компьютеров в сети…", "Looking for computers on the network…", pt: "Procurando computadores na rede…", es: "Buscando equipos en la red…", de: "Computer im Netzwerk werden gesucht…", fr: "Recherche des ordinateurs du réseau…").into()
         } else {
@@ -150,6 +155,7 @@ pub unsafe fn arrived(h: HWND, wp: WPARAM) {
     if self::key(&cur_dir()).as_ref() != Some(&key) || ui::searching() { return; }
     let denied = CACHE.lock().unwrap().get_mut(&key).is_some_and(|l| std::mem::take(&mut l.denied));
     if denied && login(h, &key) { CACHE.lock().unwrap().remove(&key); } // logged in: ask again
+    if ST.with_borrow(|st| st.rows.is_empty()) { ui::list_enter(); } // the computers or shares cascade in where the busy ring was
     reload(h);
     unsafe { ui::status_dirty(h) };
 }

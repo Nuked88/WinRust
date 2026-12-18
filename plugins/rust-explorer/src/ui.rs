@@ -91,6 +91,8 @@ thread_local! {
     static HOT: Cell<i32> = const { Cell::new(NONE) };
     static PRESS: Cell<(i32, u64)> = const { Cell::new((i32::MIN, 0)) };
     static BRUSH: Cell<isize> = const { Cell::new(0) }; // address box background
+    static TABIND: Cell<Option<(usize, f32, bool)>> = const { Cell::new(None) }; // the active tab's underline: (tab, middle x, still sliding)
+    static TABTICK: Cell<Option<u64>> = const { Cell::new(None) }; // its last frame while it slides
 }
 
 pub fn init_scale() {
@@ -241,6 +243,201 @@ thread_local! {
     static EDIT_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) }; // clamped rect for the rename EDIT control
 }
 
+// ---------- motion in the file list: rows cascade in, hover and selection glide, the wheel scrolls smoothly ----------
+// Each runs on a timer of the list that stops as soon as nothing moves: no frame is painted while the list is still.
+
+thread_local! {
+    static ROWFX: RefCell<HashMap<usize, (f32, f32, u64)>> = RefCell::new(HashMap::new()); // per row: hover 0..1, selection 0..1, last update
+    static ENTER: Cell<Option<(u64, u64)>> = const { Cell::new(None) }; // a listing coming in: (ms of it shown so far, time of the last frame)
+    static LIST_BUSY: Cell<bool> = const { Cell::new(false) }; // something in the list still moves: paint another frame
+    static WHEEL: Cell<(i32, i32, bool)> = const { Cell::new((0, 0, false)) }; // the wheel: delta not yet a unit, units still to scroll, units are rows (else px)
+    static RING_T: Cell<u64> = const { Cell::new(0) }; // when the busy ring of an empty list started (0: none shown)
+}
+const FX_TIMER: usize = 0x5246; // our timers on the list, far from the ids the list uses itself
+const WHEEL_TIMER: usize = 0x5257;
+const ICON_LINE: i32 = 40; // a wheel "line" in the thumbnail view, px
+
+/// A new listing is in the list: its rows cascade in, and none keeps the hover or selection glide of the one before.
+pub fn list_enter() {
+    ROWFX.with_borrow_mut(|m| m.clear());
+    ENTER.set(Some((0, 0)));
+    let (_, _, rows) = WHEEL.get();
+    WHEEL.set((0, 0, rows)); // the old folder's scroll does not carry over
+}
+
+/// Advances the cascade by the time since the last frame.
+fn enter_frame() {
+    let Some((shown, last)) = ENTER.get() else { return };
+    let t = now();
+    let gap = t.saturating_sub(last);
+    // a slow frame (a big folder's icons) counts as 34 ms, so the rows still come in visibly; a list that was not painted
+    // for a second (a minimized window) just shows them
+    let shown = if last == 0 { 0 } else if gap > 1000 { u64::MAX / 2 } else { shown + gap.min(34) };
+    if anim::entered(shown) { ENTER.set(None); } else { ENTER.set(Some((shown, t))); LIST_BUSY.set(true); }
+}
+
+/// How far row `k` of those in sight has come in: 1 = in place (also when no listing is coming in).
+fn entering(k: usize) -> f32 { ENTER.get().map_or(1.0, |(shown, _)| anim::enter(shown, k)) }
+
+/// The eased hover and selection of row `i` now: they glide towards `hot` / `sel`. A row seen for the first time starts
+/// with its selection as it is, so scrolling to selected rows does not fade them in.
+fn row_fx(i: usize, hot: bool, sel: bool) -> (f32, f32) {
+    let t = now();
+    let (h, s, moving) = ROWFX.with_borrow_mut(|m| {
+        let e = m.entry(i).or_insert((0.0, if sel { 1.0 } else { 0.0 }, t));
+        let rest = (e.0 == 0.0 || e.0 == 1.0) && (e.1 == 0.0 || e.1 == 1.0);
+        let dt = if rest { 16 } else { t.saturating_sub(e.2) }; // a row at rest starts with one frame, not the pause before it
+        e.2 = t;
+        e.0 = anim::approach(e.0, hot, dt, 90.0, 240.0);
+        e.1 = anim::approach(e.1, sel, dt, 120.0, 160.0);
+        (e.0, e.1, e.0 != f32::from(u8::from(hot)) || e.1 != f32::from(u8::from(sel)))
+    });
+    if moving { LIST_BUSY.set(true); }
+    (anim::ease(h), anim::ease(s))
+}
+
+/// Keeps the glide table to the rows in sight once it has grown: a long scroll paints many rows. A row scrolled away
+/// mid-glide is forgotten: it shows as it is when it comes back.
+unsafe fn prune_fx(list: HWND) {
+    if ROWFX.with_borrow(|m| m.len()) <= 160 { return; }
+    let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    let page = SendMessageW(list, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as usize + 2;
+    ROWFX.with_borrow_mut(|m| m.retain(|&i, _| (top..top + page).contains(&i)));
+}
+
+/// A frame of the list's motion: the whole list while rows come in or the ring turns, else just the rows that glide.
+unsafe fn fx_tick(list: HWND) {
+    if ENTER.get().is_some() || RING_T.get() != 0 { InvalidateRect(list, ptr::null(), 0); return; }
+    let moving: Vec<usize> = ROWFX.with_borrow(|m| m.iter().filter(|(_, e)| (e.0 > 0.0 && e.0 < 1.0) || (e.1 > 0.0 && e.1 < 1.0)).map(|(&i, _)| i).collect());
+    for i in moving { redraw_row(list, i as isize); }
+}
+
+/// The mouse wheel over the list: instead of jumping three rows it glides there over a few frames, and a fast spin slows
+/// down at the end. In the details view the list only scrolls by whole rows, so the glide is a row a frame or more; the
+/// thumbnail view scrolls by the pixel. Ctrl / Shift + wheel, "a page a notch" and a list with a name box open keep the
+/// list's own scrolling (false).
+unsafe fn wheel_glide(list: HWND, wp: WPARAM) -> bool {
+    if wp & 0x000C != 0 { return false; } // MK_SHIFT | MK_CONTROL
+    if SendMessageW(list, LVM_GETEDITCONTROL, 0, 0) != 0 { return false; }
+    let mut lines = 3u32;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &mut lines as *mut u32 as _, 0);
+    if lines == 0 || lines == u32::MAX { return false; } // off, or WHEEL_PAGESCROLL
+    let rows = SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize;
+    let per_notch = lines.min(100) as i32 * if rows { 1 } else { sc(ICON_LINE) };
+    let (rest, left, was_rows) = WHEEL.get();
+    let left = if was_rows == rows { left } else { 0 };
+    let (units, rest) = anim::wheel(rest, i32::from((wp >> 16) as u16 as i16), per_notch);
+    // turned the other way: the rest of the old glide is dropped
+    let left = if units != 0 && left != 0 && units.signum() != left.signum() { units } else { left + units };
+    WHEEL.set((rest, left, rows));
+    if left != 0 {
+        SetTimer(list, WHEEL_TIMER, 15, None);
+        wheel_tick(list); // the first step at once: the wheel answers without a frame's delay
+    }
+    true
+}
+
+/// The list's vertical scroll position (rows in the details view, px in the thumbnail view).
+unsafe fn scroll_pos(list: HWND) -> i32 {
+    let mut si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_POS, ..std::mem::zeroed() };
+    GetScrollInfo(list, SB_VERT, &mut si);
+    si.nPos
+}
+
+/// One frame of the wheel's glide.
+unsafe fn wheel_tick(list: HWND) {
+    let (rest, left, rows) = WHEEL.get();
+    let now_rows = SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize;
+    if left == 0 || now_rows != rows { wheel_stop(list); return; }
+    let step = anim::glide_step(left, if rows { 3 } else { 5 });
+    let px = if rows {
+        let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+        let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+        let h = if SendMessageW(list, LVM_GETITEMRECT, top, &mut r as *mut _ as isize) != 0 { r.bottom - r.top } else { sc(ROW_H) };
+        step * h.max(1)
+    } else { step };
+    let before = scroll_pos(list);
+    SendMessageW(list, LVM_SCROLL, 0, px as isize);
+    let left = if scroll_pos(list) != before { left - step } else { 0 }; // at the top or the bottom: the rest is dropped
+    WHEEL.set((rest, left, rows));
+    if left == 0 { KillTimer(list, WHEEL_TIMER); }
+    rehover(list);
+}
+
+/// Something else scrolls or the user acts: the wheel's glide stops where it is.
+unsafe fn wheel_stop(list: HWND) {
+    let (_, left, rows) = WHEEL.get();
+    if left != 0 { KillTimer(list, WHEEL_TIMER); }
+    WHEEL.set((0, 0, rows));
+}
+
+/// The rows moved under a pointer that did not: the hover follows to the row now under it.
+unsafe fn rehover(list: HWND) {
+    let mut at = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut at);
+    ScreenToClient(list, &mut at);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(list, &mut cr);
+    if !inside(&cr, at.x, at.y) { return; }
+    let mut ht: LVHITTESTINFO = std::mem::zeroed();
+    ht.pt = at;
+    let i = SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+    let old = ROWHOT.replace(i);
+    if old != i {
+        redraw_row(list, old);
+        redraw_row(list, i);
+    }
+}
+
+/// The list has no rows: a round badge with the folder (the magnifier after a search), what that means and a hint under
+/// it; while the network is still being asked, a turning ring instead of the badge's glyph. It comes in like the rows.
+unsafe fn paint_empty(dc: HDC, cr: &RECT) {
+    let k = entering(0);
+    let fade = |c: u32| mix(listbg(), c, k);
+    let dy = ((1.0 - k) * sc(12) as f32).round() as i32;
+    let dir = ST.with(|c| c.try_borrow().map(|s| s.dir.clone()).unwrap_or_default());
+    let search = searching();
+    let net = !search && crate::network::is_net_view(&dir);
+    let loading = net && crate::network::loading(&dir);
+    let d = sc(76);
+    let (cx, cy) = (cr.right / 2, (cr.bottom * 2 / 5).max(d / 2 + sc(12)) + dy);
+    let badge = rc(cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2);
+    fill(dc, badge, fade(mix(listbg(), pal().accent, 0.12)), d);
+    SetBkMode(dc, TRANSPARENT as i32);
+    if loading {
+        let t = now();
+        if RING_T.get() == 0 { RING_T.set(t); }
+        let (start, sweep) = anim::ring(t - RING_T.get());
+        ring(dc, cx, cy, sc(18), sc(3) as f32, fade(pal().accent), start, sweep);
+        LIST_BUSY.set(true);
+    } else {
+        RING_T.set(0);
+        let f = font(32, 400, winrust_common::style::icon_face()) as HFONT;
+        let of = SelectObject(dc, f);
+        text(dc, if search { "\u{E721}" } else { "\u{E8B7}" }, badge, fade(mix(pal().dim, pal().accent, 0.7)), DT_CENTER);
+        SelectObject(dc, of);
+        DeleteObject(f);
+    }
+    let status = if net { crate::network::status(&dir) } else { None };
+    let (title, hint) = if loading {
+        (status.unwrap_or_default(), t!("Это может занять несколько секунд", "This can take a few seconds", ja: "数秒かかることがあります", pt: "Isso pode levar alguns segundos", zh: "这可能需要几秒钟", es: "Esto puede tardar unos segundos", de: "Das kann einige Sekunden dauern", fr: "Cela peut prendre quelques secondes", tr: "Bu birkaç saniye sürebilir", tw: "這可能需要幾秒鐘", ko: "몇 초 정도 걸릴 수 있습니다").to_string())
+    } else if search {
+        (t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다").to_string(),
+            t!("Проверьте написание или поищите в другой папке", "Check the spelling or search another folder", ja: "綴りを確認するか、別のフォルダーで検索してください", pt: "Verifique a ortografia ou pesquise em outra pasta", zh: "请检查拼写或在其他文件夹中搜索", es: "Revisa la ortografía o busca en otra carpeta", de: "Schreibweise prüfen oder in einem anderen Ordner suchen", fr: "Vérifiez l’orthographe ou cherchez dans un autre dossier", tr: "Yazımı denetleyin veya başka bir klasörde arayın", tw: "請檢查拼字或在其他資料夾中搜尋", ko: "철자를 확인하거나 다른 폴더에서 검색하세요").to_string())
+    } else {
+        (t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다").to_string(),
+            status.unwrap_or_else(|| t!("Перетащите сюда файлы или нажмите Ctrl+Shift+N, чтобы создать папку", "Drag files here, or press Ctrl+Shift+N for a new folder", ja: "ここにファイルをドラッグするか、Ctrl+Shift+N で新しいフォルダーを作成します", pt: "Arraste arquivos para cá ou pressione Ctrl+Shift+N para criar uma pasta", zh: "将文件拖到此处，或按 Ctrl+Shift+N 新建文件夹", es: "Arrastra archivos aquí o pulsa Ctrl+Shift+N para crear una carpeta", de: "Dateien hierher ziehen oder Strg+Umschalt+N für einen neuen Ordner drücken", fr: "Glissez des fichiers ici ou appuyez sur Ctrl+Maj+N pour créer un dossier", tr: "Dosyaları buraya sürükleyin veya yeni klasör için Ctrl+Shift+N tuşlarına basın", tw: "將檔案拖曳到這裡，或按 Ctrl+Shift+N 建立新資料夾", ko: "파일을 여기로 끌어 오거나 Ctrl+Shift+N을 눌러 새 폴더를 만드세요").to_string()))
+    };
+    let (f_title, f_hint) = (font(15, 600, ui_face()) as HFONT, font(13, 400, ui_face()) as HFONT);
+    let of = SelectObject(dc, f_title);
+    text(dc, &title, rc(sc(24), badge.bottom + sc(14), cr.right - sc(24), badge.bottom + sc(38)), fade(pal().text), DT_CENTER);
+    SelectObject(dc, f_hint);
+    text(dc, &hint, rc(sc(24), badge.bottom + sc(40), cr.right - sc(24), badge.bottom + sc(62)), fade(pal().dim), DT_CENTER);
+    SelectObject(dc, of);
+    DeleteObject(f_title);
+    DeleteObject(f_hint);
+}
+
 /// UTF-16 code-unit length of the stem to pre-select on rename (keeps file extensions unselected).
 pub(crate) fn stem_utf16_len(name: &str, is_dir: bool) -> usize {
     if is_dir { return name.encode_utf16().count(); }
@@ -339,27 +536,24 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
     let list = cd.nmcd.hdr.hwndFrom;
     let (drives, thumbs) = ST.with(|c| c.try_borrow().map_or((false, true), |s| (this_pc(&s.dir) && !searching(), s.thumbs)));
-    if thumbs && !drives { return CDRF_DODEFAULT as isize; }
+    if thumbs && !drives {
+        if cd.nmcd.dwDrawStage == CDDS_PREPAINT { ENTER.set(None); } // the thumbnail view keeps the list's own drawing, unanimated
+        return CDRF_DODEFAULT as isize;
+    }
     let dc = cd.nmcd.hdc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
     match cd.nmcd.dwDrawStage {
-        CDDS_PREPAINT => (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize,
+        CDDS_PREPAINT => {
+            LIST_BUSY.set(false);
+            enter_frame();
+            prune_fx(list);
+            (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
+        }
         CDDS_POSTPAINT => {
-            if SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 0 {
-                // an empty folder says so instead of showing a blank list
-                let (f_big, f_txt) = (font(40, 400, winrust_common::style::icon_face()) as HFONT, font(14, 400, ui_face()) as HFONT);
-                SetBkMode(dc, TRANSPARENT as i32);
-                let mid = cr.bottom / 3;
-                let of = SelectObject(dc, f_big);
-                text(dc, "\u{E8B7}", rc(0, mid - sc(40), cr.right, mid + sc(10)), mix(listbg(), pal().dim, 0.5), DT_CENTER);
-                SelectObject(dc, f_txt);
-                let msg = if SEARCHING.with_borrow(|s| s.is_some()) { t!("Ничего не найдено", "Nothing found", ja: "何も見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Bir şey bulunamadı", tw: "找不到任何項目", ko: "검색 결과가 없습니다") } else { t!("Эта папка пуста", "This folder is empty", ja: "このフォルダーは空です", pt: "Esta pasta está vazia", zh: "此文件夹为空", es: "Esta carpeta está vacía", de: "Dieser Ordner ist leer", fr: "Ce dossier est vide", tr: "Bu klasör boş", tw: "此資料夾是空的", ko: "이 폴더는 비어 있습니다") };
-                text(dc, msg, rc(0, mid + sc(14), cr.right, mid + sc(40)), pal().dim, DT_CENTER);
-                SelectObject(dc, of);
-                DeleteObject(f_big);
-                DeleteObject(f_txt);
-            }
+            // an empty folder says so instead of showing a blank list
+            if SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 0 { paint_empty(dc, &cr); } else { RING_T.set(0); }
+            if LIST_BUSY.get() { SetTimer(list, FX_TIMER, 16, None); } // the tick stops itself; a frame that still moves starts it again
             CDRF_DODEFAULT as isize
         }
         CDDS_ITEMPREPAINT => {
@@ -378,13 +572,18 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let b = CreateSolidBrush(listbg());
             FillRect(dc, &row_r, b);
             DeleteObject(b);
+            // a new listing: each row in sight fades in and rises into place a little after the one above it
+            let first = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+            let k = entering(i.saturating_sub(first));
+            let fade = |c: u32| mix(listbg(), c, k);
+            let dy = ((1.0 - k) * sc(8) as f32).round() as i32; // text rects start 2 * dy lower: their middle moves by dy
             if hdr {
                 // a date heading: only its name, in the accent colour, never highlighted
                 let x0 = r.left;
                 SetBkMode(dc, TRANSPARENT as i32);
                 let of = SelectObject(dc, list_fonts().0 as HFONT);
-                text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8), cr.right, r.bottom), pal().accent, DT_LEFT);
-                fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), pal().line, 0);
+                text(dc, &name[1..], rc(x0 + sc(16), r.top + sc(8) + dy, cr.right, r.bottom), fade(pal().accent), DT_LEFT);
+                fill(dc, rc(sc(16), r.bottom - 1, cr.right - sc(16), r.bottom), fade(pal().line), 0);
                 SelectObject(dc, of);
                 return CDRF_SKIPDEFAULT as isize;
             }
@@ -392,21 +591,29 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let hot = ROWHOT.get() == i as isize;
             let focus = GetFocus() == list;
             let pill = rc(sc(6), r.top + sc(2), cr.right - sc(6), r.bottom - sc(2));
-            let bg = match (sel, focus) {
-                (true, true) => mix(listbg(), pal().accent, if hot { 0.26 } else { 0.20 }),
-                (true, false) => mix(listbg(), pal().text, 0.10),
-                _ if hot => mix(listbg(), pal().text, 0.055),
-                _ => listbg(),
-            };
+            // hover and selection glide in and out: the soft hover pill, the accent one of the selection over it
+            let (hv, sv) = row_fx(i, hot, sel);
+            let chosen = if focus { mix(listbg(), pal().accent, 0.20 + 0.06 * hv) } else { mix(listbg(), pal().text, 0.10) };
+            let bg = fade(mix(mix(listbg(), pal().text, 0.055 * hv), chosen, sv));
             if bg != listbg() { fill(dc, pill, bg, sc(10)); }
-            if sel { fill(dc, rc(pill.left, pill.top + sc(8), pill.left + sc(3), pill.bottom - sc(8)), if focus { pal().accent } else { pal().dim }, sc(3)); }
+            if sv > 0.01 {
+                // the selection marker grows from the middle of the row
+                let full = (pill.bottom - pill.top - 2 * sc(8)).max(sc(2));
+                let len = ((full as f32 * sv).round() as i32).max(sc(2));
+                let mid = (pill.top + pill.bottom) / 2;
+                fill(dc, rc(pill.left, mid - len / 2, pill.left + sc(3), mid - len / 2 + len), fade(mix(bg, if focus { pal().accent } else { pal().dim }, sv)), sc(3));
+            }
             // columns from the header widths (left of the row = minus the horizontal scroll)
             let cw: Vec<i32> = (0..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).collect();
             let x: Vec<i32> = (0..4).map(|k| r.left + cw[..k].iter().sum::<i32>()).collect();
             let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
+            if icon >= 0 && k > 0.15 {
+                // coming in: the icon shows through the list's colour, three quarters, then half of it, then whole
+                let blend = if k < 0.45 { ILD_BLEND50 } else if k < 0.8 { ILD_BLEND25 } else { 0 };
+                ImageList_DrawEx(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2 + dy, 0, 0, CLR_NONE as u32, listbg(), ILD_TRANSPARENT | blend);
+            }
             let (f_name, f_det) = list_fonts();
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_name as HFONT);
@@ -420,17 +627,18 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 fill(dc, rc(frame.left + 1, frame.top + 1, frame.right - 1, frame.bottom - 1), self::pill(), sc(4));
                 fill(dc, rc(frame.left + 1, frame.bottom - sc(2), frame.right - 1, frame.bottom), pal().accent, sc(2));
             } else {
-                text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
+                text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top + 2 * dy, x[1] - sc(8), r.bottom), fade(pal().text), DT_LEFT);
             }
             SelectObject(dc, f_det as HFONT);
-            let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
+            let dim = fade(mix(pal().dim, pal().text, 0.45 * sv));
+            let top = r.top + 2 * dy;
             let details = if drives { drive_text(&name, 1) } else { friendly_date(time) };
-            text(dc, &details, rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
+            text(dc, &details, rc(x[1] + sc(10), top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
             let kind = if drives { drive_text(&name, 2) } else if hit_of_search { p.parent().map_or(String::new(), |d| d.to_string_lossy().into_owned()) } else { type_text(&name, is_dir) };
-            text(dc, &kind, rc(x[2] + sc(10), r.top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
+            text(dc, &kind, rc(x[2] + sc(10), top, x[3] - sc(8), r.bottom), dim, DT_LEFT | DT_PATH_ELLIPSIS);
             if drives || !is_dir {
                 let capacity = if drives { drive_text(&name, 3) } else { size_text(size) };
-                text(dc, &capacity, rc(x[3], r.top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT);
+                text(dc, &capacity, rc(x[3], top, x[3] + cw[3] - sc(14), r.bottom), dim, DT_RIGHT);
             }
             SelectObject(dc, of);
             CDRF_SKIPDEFAULT as isize
@@ -483,6 +691,14 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         SetBkColor(dc, pill());
         if BRUSH.get() == 0 { BRUSH.set(CreateSolidBrush(pill()) as isize); }
         return BRUSH.get();
+    }
+    match m {
+        WM_TIMER if wp == FX_TIMER => { KillTimer(h, FX_TIMER); fx_tick(h); return 0; } // our frames, not the list's timers
+        WM_TIMER if wp == WHEEL_TIMER => { wheel_tick(h); return 0; }
+        WM_MOUSEWHEEL if wheel_glide(h, wp) => return 0,
+        // the user takes over (keys, a click, the scrollbar): the glide stops. Not on WM_VSCROLL: the glide's own steps may send it
+        WM_KEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN => wheel_stop(h),
+        _ => {}
     }
     if m == WM_MOUSEMOVE {
         // hover row for list_draw
@@ -653,6 +869,24 @@ pub(crate) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteGraphics(g);
 }
 
+/// An anti-aliased arc with round ends around (cx, cy): `start` degrees from the top, clockwise, `sweep` degrees long.
+unsafe fn ring(dc: HDC, cx: i32, cy: i32, r: i32, width: f32, c: u32, start: f32, sweep: f32) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let mut g: *mut GpGraphics = ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() { return; }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let mut pen: *mut GpPen = ptr::null_mut();
+    GdipCreatePen1(0xFF00_0000 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), width, UnitPixel, &mut pen); // COLORREF -> ARGB
+    if !pen.is_null() {
+        GdipSetPenStartCap(pen, LineCapRound);
+        GdipSetPenEndCap(pen, LineCapRound);
+        let (x, y, d) = ((cx - r) as f32, (cy - r) as f32, (2 * r) as f32);
+        GdipDrawArc(g, pen, x, y, d, d, start - 90.0, sweep); // GDI+ counts from 3 o'clock
+        GdipDeletePen(pen);
+    }
+    GdipDeleteGraphics(g);
+}
+
 pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetTextColor(dc, c);
     DrawTextW(dc, w(s).as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -662,6 +896,26 @@ pub(crate) unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
 unsafe fn glow(dc: HDC, key: i32, r: RECT, base: u32, to: u32, rad: i32, on: bool) {
     let (t, p) = (hv(key, on), press_t(key));
     if t > 0.01 || p > 0.0 { fill(dc, r, mix(mix(base, to, t), pal().accent, 0.45 * p), rad); }
+}
+
+/// The active tab's accent underline: it slides to the tab chosen and stretches on the way; otherwise (the window resized,
+/// a tab opened) it stays under its tab.
+unsafe fn tab_underline(dc: HDC, tabs: &[RECT], active: usize) {
+    let Some(t) = tabs.get(active) else { TABIND.set(None); return };
+    let goal = (t.left + t.right) as f32 / 2.0;
+    let x = match TABIND.get() {
+        Some((was, x, sliding)) if was != active || sliding => {
+            let now_t = now();
+            let dt = TABTICK.replace(Some(now_t)).map_or(16, |last| now_t.saturating_sub(last));
+            anim::follow(x, goal, dt, 45.0)
+        }
+        _ => goal,
+    };
+    let sliding = x != goal;
+    TABIND.set(Some((active, x, sliding)));
+    if sliding { BUSY.set(true); } else { TABTICK.set(None); }
+    let wd = sc(24) as f32 + ((goal - x).abs() * 0.5).min(sc(60) as f32);
+    fill(dc, rc((x - wd / 2.0).round() as i32, t.bottom - sc(3), (x + wd / 2.0).round() as i32, t.bottom), pal().accent, sc(3));
 }
 
 unsafe fn paint_chrome(hwnd: HWND) {
@@ -691,7 +945,6 @@ unsafe fn paint_chrome(hwnd: HWND) {
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
         let p = press_t(TAB + i as i32);
         fill(dc, *t, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.35 * p), sc(8));
-        if ta > 0.01 { fill(dc, rc(t.left + (t.right - t.left) / 2 - sc(12), t.bottom - sc(3), t.left + (t.right - t.left) / 2 + sc(12), t.bottom), mix(pal().active, pal().accent, ta), sc(3)); }
         SelectObject(dc, f_txt);
         text(dc, &labels[i], rc(t.left + sc(14), t.top, t.right - sc(if labels.len() > 1 { 30 } else { 10 }), t.bottom), mix(pal().dim, pal().text, ta.max(th)), DT_LEFT);
         if labels.len() > 1 && (on || th > 0.05) {
@@ -701,6 +954,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
             text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.4 }), DT_CENTER);
         }
     }
+    tab_underline(dc, &l.tabs, active);
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
@@ -929,7 +1183,11 @@ thread_local! {
     static NAV: RefCell<Vec<NavItem>> = const { RefCell::new(Vec::new()) };
     static NAVWND: Cell<isize> = const { Cell::new(0) };
     static NAVHOT: Cell<i32> = const { Cell::new(-1) };
-    static NAVSCROLL: Cell<i32> = const { Cell::new(0) }; // px the pane is scrolled down (many drives, #326)
+    static NAVSCROLL: Cell<i32> = const { Cell::new(0) }; // px the pane is scrolled down (many drives, #326), where it is now
+    static NAVGOAL: Cell<i32> = const { Cell::new(0) }; // where its scroll glides to (the wheel, a click in the track)
+    static NAVPOS: Cell<f32> = const { Cell::new(0.0) }; // NAVSCROLL unrounded, for the glide
+    static NAVTICK: Cell<Option<u64>> = const { Cell::new(None) }; // the last frame of the pane's motion (None: at rest)
+    static NAVIND: Cell<Option<f32>> = const { Cell::new(None) }; // middle of the accent marker of where we are, in list px
     static NAVGRAB: Cell<Option<i32>> = const { Cell::new(None) }; // dragging the pane's scrollbar: pointer y minus the thumb's top
     static NAVBAR_HOT: Cell<bool> = const { Cell::new(false) }; // the pointer is over the scrollbar: it widens
     static KNOWN_FOLDERS: std::cell::OnceCell<Vec<pins::KnownFolder>> = const { std::cell::OnceCell::new() };
@@ -1140,11 +1398,50 @@ fn nav_clamp(cur: i32, by: i32, content: i32, view: i32) -> i32 {
 /// Height of everything in the pane, its margins included.
 fn nav_content() -> i32 { NAV.with_borrow(|n| n.iter().map(nav_h).sum::<i32>()) + sc(16) }
 
+/// Scrolls the pane by `by` px: it glides there, and another wheel turn adds to where it is going. Also keeps it inside
+/// the list after the window grew or a drive left.
 unsafe fn nav_scroll(hwnd: HWND, by: i32) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
-    let s = nav_clamp(NAVSCROLL.get(), by, nav_content(), cr.bottom);
+    let (content, view) = (nav_content(), cr.bottom);
+    let goal = nav_clamp(NAVGOAL.get(), by, content, view);
+    let cur = nav_clamp(NAVSCROLL.get(), 0, content, view);
+    let moved = NAVSCROLL.replace(cur) != cur;
+    if moved { NAVPOS.set(cur as f32); }
+    if (NAVGOAL.replace(goal) != goal) | moved { InvalidateRect(hwnd, ptr::null(), 0); }
+}
+
+/// Puts the pane at `to` px at once (the thumb is dragged: it must stay under the pointer).
+unsafe fn nav_jump(hwnd: HWND, to: i32) {
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let s = nav_clamp(to, 0, nav_content(), cr.bottom);
+    NAVGOAL.set(s);
+    NAVPOS.set(s as f32);
     if NAVSCROLL.replace(s) != s { InvalidateRect(hwnd, ptr::null(), 0); }
+}
+
+/// ms since the pane's last frame of motion; a motion that starts counts one frame.
+fn nav_dt() -> u64 {
+    let t = now();
+    NAVTICK.replace(Some(t)).map_or(16, |last| t.saturating_sub(last))
+}
+
+/// One frame of the pane's scroll towards its goal; true while it still moves. The hover moves on to the item that is
+/// now under the pointer.
+unsafe fn nav_glide(hwnd: HWND, cr: &RECT, dt: u64) -> bool {
+    let goal = NAVGOAL.get();
+    if NAVSCROLL.get() == goal { NAVPOS.set(goal as f32); return false; }
+    let p = anim::follow(NAVPOS.get(), goal as f32, dt, 55.0);
+    NAVPOS.set(p);
+    NAVSCROLL.set(p.round() as i32);
+    if NAVGRAB.get().is_none() {
+        let mut at = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut at);
+        ScreenToClient(hwnd, &mut at);
+        if inside(cr, at.x, at.y) && !on_nav_bar(hwnd, at.x) { NAVHOT.set(nav_hit(at.y).map_or(-1, |i| i as i32)); }
+    }
+    NAVSCROLL.get() != goal
 }
 
 // ---------- the pane's scrollbar (#75): thin, painted like the rest of the pane, only when the items do not fit ----------
@@ -1196,8 +1493,7 @@ unsafe fn nav_bar_drag(hwnd: HWND, y: i32, grab: i32) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     let Some((top, track, _, len)) = nav_bar(&cr) else { return };
-    let to = scrollbar::offset_at(nav_content(), cr.bottom, track, len, y - top - grab);
-    nav_scroll(hwnd, to - NAVSCROLL.get());
+    nav_jump(hwnd, scrollbar::offset_at(nav_content(), cr.bottom, track, len, y - top - grab));
 }
 
 /// Item under y (None over headings or empty space).
@@ -1220,6 +1516,8 @@ unsafe fn paint_nav(hwnd: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     BUSY.set(false);
+    let dt = nav_dt();
+    let mut moving = nav_glide(hwnd, &cr, dt);
     let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1)));
     let old = SelectObject(dc, bmp);
     let bg = CreateSolidBrush(pal().bg);
@@ -1232,11 +1530,12 @@ unsafe fn paint_nav(hwnd: HWND) {
     // where we are = the deepest item that contains the current folder
     let cur = ST.with(|c| c.try_borrow().ok().map(|s| s.dir.to_string_lossy().to_lowercase())).unwrap_or_default();
     let hot = NAVHOT.get();
-    NAV.with_borrow(|n| {
+    let here_at = NAV.with_borrow(|n| {
         let here = n.iter().enumerate().filter(|(_, it)| !it.path.as_os_str().is_empty() && cur.starts_with(&it.path.to_string_lossy().to_lowercase())).max_by_key(|(_, it)| it.path.as_os_str().len()).map(|(i, _)| i)
             // \\server\share that is no mapped drive or WSL: under Network
             .or_else(|| n.iter().position(|it| crate::network::is_network(&it.path)).filter(|_| cur.starts_with(r"\\")));
         let mut y = sc(8) - NAVSCROLL.get();
+        let mut here_at = None; // middle of the title line of where we are, in list px
         for (i, it) in n.iter().enumerate() {
             if it.path.as_os_str().is_empty() {
                 SelectObject(dc, f_head);
@@ -1249,7 +1548,7 @@ unsafe fn paint_nav(hwnd: HWND) {
             let (th, ta) = (hv(5000 + i as i32, hot == i as i32), hv(6000 + i as i32, here == Some(i)));
             let p = press_t(5000 + i as i32);
             if th.max(ta) > 0.01 || p > 0.0 { fill(dc, r, mix(mix(mix(pal().bg, pal().hover, th), pal().active, ta), pal().accent, 0.3 * p), sc(10)); }
-            if ta > 0.01 { fill(dc, rc(r.left, y + sc(10), r.left + sc(3), y + hgt - sc(10)), mix(pal().active, pal().accent, ta), sc(3)); }
+            if here == Some(i) { here_at = Some((y + NAVSCROLL.get()) as f32 + sc(NAV_ROW) as f32 / 2.0); }
             let line = rc(r.left, y, r.right, y + sc(NAV_ROW)); // the title line (a drive has its usage bar below it)
             SelectObject(dc, f_glyph);
             text(dc, it.glyph, rc(r.left + sc(10), line.top, r.left + sc(40), line.bottom), mix(pal().dim, pal().accent, ta), DT_CENTER);
@@ -1268,7 +1567,22 @@ unsafe fn paint_nav(hwnd: HWND) {
             }
             y += hgt;
         }
+        here_at
     });
+    // the accent marker of where we are slides from the old item to the new one and stretches on the way, as in
+    // Windows 11's navigation pane; it shows up in place the first time
+    let ind = match (NAVIND.get(), here_at) {
+        (Some(cur), Some(goal)) => Some(anim::follow(cur, goal, dt, 45.0)),
+        (_, goal) => goal,
+    };
+    NAVIND.set(ind);
+    if let (Some(c), Some(goal)) = (ind, here_at) {
+        moving |= c != goal;
+        let len = sc(16) as f32 + ((goal - c).abs() * 0.6).min(sc(30) as f32);
+        let mid = c - NAVSCROLL.get() as f32;
+        fill(dc, rc(sc(8), (mid - len / 2.0).round() as i32, sc(11), (mid + len / 2.0).round() as i32), pal().accent, sc(3));
+    }
+    if moving { BUSY.set(true); } else { NAVTICK.set(None); }
     paint_nav_bar(dc, &cr);
     fill(dc, rc(cr.right - 1, 0, cr.right, cr.bottom), pal().line, 0); // hairline between the pane and the list
     BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
