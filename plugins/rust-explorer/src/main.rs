@@ -598,6 +598,24 @@ mod sh {
         }
     }
 
+    /// The first right click of a session waits for every shell extension's DLL to load (antivirus, archivers, cloud
+    /// drives, Git...). A throwaway menu for a file and a folder, built on a thread of its own a moment after start,
+    /// loads them ahead of time; the thread then stays parked so its apartment, and the DLLs, stay loaded.
+    pub fn warm_menus(samples: Vec<PathBuf>) {
+        std::thread::spawn(move || unsafe {
+            std::thread::sleep(std::time::Duration::from_millis(1500)); // after the window is up and listed
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() { return; }
+            for p in samples.iter().filter(|p| p.exists()) {
+                let Ok(cm) = selection_ui::<IContextMenu>(HWND::default(), std::slice::from_ref(p), false) else { continue };
+                if let Ok(menu) = CreatePopupMenu() {
+                    let _ = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL);
+                    let _ = DestroyMenu(menu);
+                }
+            }
+            loop { std::thread::park(); }
+        });
+    }
+
     enum MenuMessages {
         Native(IContextMenu2),
         Themed(IContextMenu3),
@@ -1970,6 +1988,8 @@ fn main() {
             }
             win
         };
+        // the right-click menus' shell extensions load in the background: the first menu opens at once
+        sh::warm_menus([env::current_exe().ok(), env::var_os("USERPROFILE").map(PathBuf::from)].into_iter().flatten().collect());
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, 0 as _, 0, 0) > 0 {
             // Before translating or dispatching to the focused child: the list, address/search

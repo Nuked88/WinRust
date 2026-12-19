@@ -4,10 +4,10 @@ use native_windows_gui as nwg;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    ptr::{null, null_mut},
+    ptr::null,
     time::{Duration, Instant},
 };
-use winapi::shared::windef::{HMENU, HWND};
+use winapi::shared::windef::HWND;
 use winapi::um::winuser::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1093,15 +1093,11 @@ impl App {
         if items.is_empty() {
             return None;
         }
-        set_menu_theme(self.ui.borrow().th.dark);
+        // in the WinRust style: the same rows, picked by their depth-first index, like the acts are pushed
         let mut acts: Vec<Act> = vec![];
-        let menu = build_menu(items, &mut acts);
-        let id = unsafe {
-            SetForegroundWindow(hwnd);
-            TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, hwnd, null_mut())
-        };
-        unsafe { DestroyMenu(menu) };
-        (id > 0).then(|| acts[id as usize - 1])
+        let rows = style_rows(items, &mut acts);
+        let id = unsafe { winrust_common::menu::show(hwnd as _, &rows, x, y) };
+        id.and_then(|i| acts.get(i).copied())
     }
 
     // ================= действия =================
@@ -1548,30 +1544,15 @@ pub fn descendants(parent_of: &HashMap<u32, u32>, roots: &[u32]) -> Vec<u32> {
     out
 }
 
-fn build_menu(items: &[MI], acts: &mut Vec<Act>) -> HMENU {
-    unsafe {
-        let m = CreatePopupMenu();
-        for it in items {
-            match it {
-                MI::Item(t, a) => {
-                    acts.push(*a);
-                    AppendMenuW(m, MF_STRING, acts.len(), wide(t).as_ptr());
-                }
-                MI::Check(t, a, on) => {
-                    acts.push(*a);
-                    AppendMenuW(m, MF_STRING | if *on { MF_CHECKED } else { 0 }, acts.len(), wide(t).as_ptr());
-                }
-                MI::Sep => {
-                    AppendMenuW(m, MF_SEPARATOR, 0, null());
-                }
-                MI::Sub(t, sub) => {
-                    let h = build_menu(sub, acts);
-                    AppendMenuW(m, MF_POPUP, h as usize, wide(t).as_ptr());
-                }
-            }
-        }
-        m
-    }
+/// The menu as WinRust-style rows; `acts` gets each pickable row's action in the same depth-first order.
+fn style_rows(items: &[MI], acts: &mut Vec<Act>) -> Vec<winrust_common::menu::Item> {
+    use winrust_common::menu::Item;
+    items.iter().map(|it| match it {
+        MI::Item(t, a) => { acts.push(*a); Item::text(*t) }
+        MI::Check(t, a, on) => { acts.push(*a); Item::text(*t).checked(*on) }
+        MI::Sep => Item::Sep,
+        MI::Sub(t, sub) => Item::sub(*t, style_rows(sub, acts)),
+    }).collect()
 }
 
 /// Тёмные/светлые системные меню (недокументированные функции uxtheme: 135 — SetPreferredAppMode, 136 — FlushMenuThemes).

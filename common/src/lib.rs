@@ -19,6 +19,7 @@ pub mod files;
 pub mod journal;
 pub mod launch;
 pub mod mem;
+pub mod menu; // right-click menus in the WinRust style, for any app
 pub mod mft;
 pub mod mods;
 pub mod place;

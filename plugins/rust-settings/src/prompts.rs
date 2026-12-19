@@ -256,18 +256,16 @@ unsafe fn adapter_menu(hwnd: HWND, e: netedit::Edit, x: i32, y: i32) {
             (5, t!("Сетевые подключения (панель управления)", "Network Connections (Control Panel)", ja: "ネットワーク接続 (コントロール パネル)", pt: "Conexões de Rede (Painel de Controle)", zh: "网络连接（控制面板）", es: "Conexiones de red (Panel de control)", de: "Netzwerkverbindungen (Systemsteuerung)", fr: "Connexions réseau (Panneau de configuration)", tr: "Ağ Bağlantıları (Denetim Masası)", tw: "網路連線（控制台）")),
             (6, t!("Центр управления сетями", "Network and Sharing Center", ja: "ネットワークと共有センター", pt: "Central de Rede e Compartilhamento", zh: "网络和共享中心", es: "Centro de redes y recursos compartidos", de: "Netzwerk- und Freigabecenter", fr: "Centre Réseau et partage", tr: "Ağ ve Paylaşım Merkezi", tw: "網路和共用中心")),
         ];
-        let m = CreatePopupMenu();
-        for (id, label) in items {
-            if id == 4 || id == 5 {
-                AppendMenuW(m, MF_SEPARATOR, 0, null());
-            }
-            let w = wide(label);
-            AppendMenuW(m, MF_STRING, id, w.as_ptr()); // the menu copies the text
+        use winrust_common::menu::Item;
+        let glyphs = ["\u{E968}", "\u{E774}", "\u{E895}", "\u{E7E8}", "\u{E839}", "\u{E8CE}"];
+        let mut rows = Vec::new();
+        for ((id, label), g) in items.into_iter().zip(glyphs) {
+            if id == 4 || id == 5 { rows.push(Item::Sep); }
+            rows.push(Item::text(label).glyph(g));
         }
         let mut pt = POINT { x, y };
         ClientToScreen(hwnd, &mut pt);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
-        DestroyMenu(m);
+        let cmd = winrust_common::menu::show(hwnd, &rows, pt.x, pt.y).map_or(0, |i| i + 1); // in the WinRust style
         match cmd {
             1 => net_op(hwnd, e, NetOp::Ip),
             2 => net_op(hwnd, e, NetOp::Dns),
@@ -302,13 +300,15 @@ pub(super) unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
         let Some(n) = hit else { return };
         let Some(profile) = n.profile.clone() else { return };
         let (on, off, forget) = (wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線")), wide(t!("Отключить", "Disconnect", ja: "切断", pt: "Desconectar", zh: "断开连接", es: "Desconectar", de: "Trennen", fr: "Déconnecter", tr: "Bağlantıyı kes", tw: "中斷連線")), wide(t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络", es: "Olvidar red", de: "Netzwerk entfernen", fr: "Oublier le réseau", tr: "Ağı unut", tw: "忘記網路")));
-        let m = CreatePopupMenu();
-        AppendMenuW(m, MF_STRING, 1, if n.connected { off.as_ptr() } else { on.as_ptr() });
-        AppendMenuW(m, MF_STRING, 2, forget.as_ptr());
+        use winrust_common::menu::Item;
+        let label = |v: &[u16]| String::from_utf16_lossy(&v[..v.len().saturating_sub(1)]);
+        let rows = [
+            Item::text(label(if n.connected { &off } else { &on })).glyph(if n.connected { "\u{F384}" } else { "\u{E701}" }),
+            Item::text(label(&forget)).glyph("\u{E74D}"),
+        ];
         let mut pt = POINT { x, y };
         ClientToScreen(hwnd, &mut pt);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
-        DestroyMenu(m);
+        let cmd = winrust_common::menu::show(hwnd, &rows, pt.x, pt.y).map_or(0, |i| i + 1); // in the WinRust style
         match cmd {
             1 if n.connected => drop(wifi::disconnect()),
             1 => wifi_click(hwnd, n),
