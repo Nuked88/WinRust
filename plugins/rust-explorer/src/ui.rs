@@ -113,7 +113,7 @@ fn now() -> u64 { unsafe { GetTickCount64() } }
 
 fn ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
 
-fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, t: f32) -> u32 {
     let ch = |s: u32| {
         let (x, y) = (((a >> s) & 255) as f32, ((b >> s) & 255) as f32);
         (x + (y - x) * t) as u32
@@ -221,6 +221,7 @@ fn style_list_with_font(list: HWND, body: isize) {
         SendMessageW(list, WM_SETFONT, body as usize, 1);
         row_height(list, SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize);
         SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
+        crate::listbar::attach(list); // its scrollbars in the palette, not the theme's black
     }
 }
 
@@ -366,7 +367,7 @@ unsafe fn wheel_tick(list: HWND) {
 }
 
 /// Something else scrolls or the user acts: the wheel's glide stops where it is.
-unsafe fn wheel_stop(list: HWND) {
+pub(crate) unsafe fn wheel_stop(list: HWND) {
     let (_, left, rows) = WHEEL.get();
     if left != 0 { KillTimer(list, WHEEL_TIMER); }
     WHEEL.set((0, 0, rows));
@@ -699,7 +700,17 @@ unsafe fn redraw_row(list: HWND, i: isize) {
 
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
-unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, id: usize, data: usize) -> LRESULT {
+    if m == WM_NCDESTROY { crate::listbar::detach(h); }
+    let r = list_sub_body(h, m, wp, lp, id, data);
+    // anything that may scroll, resize, show or hide the list: the palette scrollbars follow the native ones
+    if matches!(m, WM_PAINT | WM_NCPAINT | WM_VSCROLL | WM_HSCROLL | WM_WINDOWPOSCHANGED | WM_STYLECHANGED | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_KEYDOWN | LVM_SCROLL | LVM_ENSUREVISIBLE | LVM_SETVIEW) {
+        crate::listbar::sync(h);
+    }
+    r
+}
+
+unsafe fn list_sub_body(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
     if m == WM_CTLCOLOREDIT {
         let dc = wp as HDC;
         SetTextColor(dc, pal().text);
@@ -783,7 +794,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
 
-fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
+pub(crate) fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
 fn layout(cw: i32, n: usize) -> Layout {
     let (ty0, ty1) = (sc(8), sc(36));

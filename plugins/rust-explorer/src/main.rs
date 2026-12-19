@@ -48,6 +48,7 @@ mod finding;
 mod edits;
 mod network; // the Network place: computers, a server's shares (listed off the UI thread)
 mod scrollbar; // the left pane's scrollbar geometry (pure)
+mod listbar; // the file list's scrollbars painted in the palette over the native (black) ones
 mod anim; // easing, glides, the wheel's frames, the rows' cascade, the busy ring (pure)
 use places::*;
 use desktop::*;
