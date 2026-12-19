@@ -757,7 +757,19 @@ unsafe fn list_sub_body(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _da
                     let b = CreateSolidBrush(pal().bg); // the bar behind the columns too
                     FillRect(nm.hdc, &nm.rc, b);
                     DeleteObject(b);
-                    CDRF_NOTIFYITEMDRAW as isize
+                    (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
+                }
+                CDDS_POSTPAINT => {
+                    // the strip right of the last column: the dark header theme paints it near black after our fill
+                    let n = SendMessageW(hdr, HDM_GETITEMCOUNT, 0, 0).max(0) as usize;
+                    let end = (0..n).fold(0, |end, i| {
+                        let mut r: RECT = std::mem::zeroed();
+                        if SendMessageW(hdr, HDM_GETITEMRECT, i, &mut r as *mut _ as isize) != 0 { end.max(r.right) } else { end }
+                    });
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(hdr, &mut cr);
+                    if end < cr.right { fill(nm.hdc, rc(end, cr.top, cr.right, cr.bottom), pal().bg, 0); }
+                    0
                 }
                 CDDS_ITEMPREPAINT => {
                     let (dc, r, i) = (nm.hdc, nm.rc, nm.dwItemSpec);

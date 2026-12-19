@@ -5,6 +5,8 @@
 Each item says how far it was checked: **tests** (unit tests), **built** (compiles, never run), **ran** (run by hand on a live system), **e2e** (full install/uninstall on a live system).
 
 ## Done
+### v0.9.3
+- **rust-explorer** (*clippy*): the column header right of the last column is painted in the palette, no longer near black once the columns are narrower than the list.
 ### v0.9.2
 - **rust-explorer** (*clippy*): the file list's scrollbars are painted in the palette (a thin rounded thumb that widens under the pointer, as in the left pane) over the native ones, which the dark theme draws near black whatever the colours. Drag the thumb, click the track for a page; the wheel goes to the list.
 ### v0.9.1
