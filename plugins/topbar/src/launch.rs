@@ -59,8 +59,8 @@ pub(super) unsafe fn start_menu() {
         targets.push(*to);
         letters.push(k);
     }
-    let head = (null_mut(), "\u{E700}", t!("Пуск", "Start", ja: "開始", pt: "Iniciar", zh: "启动", es: "Iniciar", fr: "Démarrer", tr: "Başlat", tw: "啟動").to_string(), String::new());
-    fly::menu(tip_cx(&bar_layout(bar), 0), Some(head), items, move |i| {
+    // no "Start" title row: it only repeated the button just clicked
+    fly::menu(tip_cx(&bar_layout(bar), 0), None, items, move |i| {
         let Some(&to) = targets.get(i) else { return };
         let quiet = |c: &mut Command| { let _ = c.creation_flags(NO_WINDOW).spawn(); };
         match to {

@@ -5,6 +5,9 @@
 Each item says how far it was checked: **tests** (unit tests), **built** (compiles, never run), **ran** (run by hand on a live system), **e2e** (full install/uninstall on a live system).
 
 ## Done
+### v0.9.4
+- **topbar** (*clippy*): with the Dynamic Island on, a new notification opens the island for 6 s (longer under the pointer) with a bell, the app, the time and the text over two lines, instead of the pop-up by the clock; a click dismisses it. Notifications are read only while Explorer is not running (as before): with Explorer, Windows shows its own. The island's right-click menu is the bar's own styled menu. The Start button's menu no longer has a "Start" title row.
+- **rust-explorer** (*clippy*): the file menus are painted in the WinRust style in the windows too, not only on the desktop, and by default (the desktop's View menu turns it off: "Use WinRust theme for file menus"). The zip-row menu and the unpin fallback menu use the styled menu as well.
 ### v0.9.3
 - **rust-explorer** (*clippy*): the column header right of the last column is painted in the palette, no longer near black once the columns are narrower than the list.
 ### v0.9.2

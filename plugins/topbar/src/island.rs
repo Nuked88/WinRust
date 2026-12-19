@@ -3,6 +3,7 @@
 //!   - slim:     a thin line, when "fold into a thin line" is on and nothing plays, or after a right click;
 //!   - compact:  the clock, or a moving equalizer and the track's title while music plays;
 //!   - expanded: time and date, the track with previous / play-pause / next, the battery.
+//! A new notification opens it for a few seconds with the app and the text (instead of the pop-up by the clock).
 //! It opens while the pointer is over it, a click keeps it open (a second click lets it go), a right click opens its menu.
 //! A new track opens it for a few seconds. It hides while a fullscreen app runs.
 //!
@@ -28,6 +29,8 @@ const EXPANDED: (f32, f32) = (380.0, 124.0); // with a player: track row + contr
 const EXPANDED_IDLE: (f32, f32) = (300.0, 84.0); // nothing playing: the time and date
 const TOP_GAP: f32 = 8.0; // above a floating island
 const NOTCH_EXTRA: f32 = 4.0; // a notch is a little taller: its top half sits under the screen edge
+const NOTE: (f32, f32) = (380.0, 84.0); // a notification: the app and two lines of text
+const NOTE_MS: u64 = 6000; // how long a notification stays (longer while the pointer is over it)
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Size {
@@ -54,6 +57,8 @@ struct State {
     shown: bool,
     last_frame: u64, // the tick of the last animation step: the spring runs on real time
     last_poll: u64,
+    note: Option<(String, String)>, // the notification shown: app, text
+    note_until: u64,
 }
 
 thread_local! {
@@ -61,6 +66,7 @@ thread_local! {
     static ST: RefCell<State> = const { RefCell::new(State {
         hwnd: null_mut(), w: 0.0, h: 0.0, vw: 0.0, vh: 0.0, alpha: 0.0, hover: false, pinned: false, folded: false,
         peek_until: 0, hot: -1, track: String::new(), phase: 0.0, shown: false, last_frame: 0, last_poll: 0,
+        note: None, note_until: 0,
     }) };
 }
 static POLLING: AtomicBool = AtomicBool::new(false);
@@ -268,8 +274,12 @@ unsafe fn step() -> bool {
         }
         s.track = title;
         let keep_open = playing && !s.folded && crate::opt(Opt::IslandKeepOpen) != 0;
-        let size = target(s.hover, s.pinned || keep_open, s.folded, t < s.peek_until, slim_allowed(), playing);
-        let (tw, th) = dims(size, playing, m.is_some());
+        // a notification stays while the pointer is over it, then goes a moment after
+        if s.note.is_some() && s.hover { s.note_until = s.note_until.max(t + 1500); }
+        if t >= s.note_until { s.note = None; }
+        let noting = s.note.is_some();
+        let size = if noting { Size::Expanded } else { target(s.hover, s.pinned || keep_open, s.folded, t < s.peek_until, slim_allowed(), playing) };
+        let (tw, th) = if noting { (NOTE.0, NOTE.1 + if notch() { NOTCH_EXTRA } else { 0.0 }) } else { dims(size, playing, m.is_some()) };
         // real elapsed time: a late WM_TIMER must not slow the animation down (clamped after a rest)
         let dt = (t.saturating_sub(s.last_frame) as f32 / 1000.0).clamp(0.004, 0.05);
         s.last_frame = t;
@@ -306,6 +316,7 @@ unsafe fn step() -> bool {
 /// Draws the island into a 32-bit top-down DIB and hands it to the layered window.
 unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let (lw, lh, alpha, phase, hot, expanded_ish) = ST.with_borrow(|s| (s.w, s.h, s.alpha, s.phase, s.hot, s.h > (COMPACT.1 + EXPANDED_IDLE.1) / 2.0));
+    let note = ST.with_borrow(|s| s.note.clone());
     let (w, h) = (sc(lw.round() as i32).max(2), sc(lh.round() as i32).max(2));
     let sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     let sy = top_y();
@@ -343,7 +354,24 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
     let (time, _) = clock_texts();
     if h > sc(14) {
-        if expanded_ish {
+        if let Some((app, body)) = note.as_ref().filter(|_| expanded_ish) {
+            // a notification: a bell on an accent-tinted tile, the app, the text over up to two lines
+            let y = |v: i32| top_pad + sc(v);
+            let tile = RECT { left: sc(18), top: y(18), right: sc(66), bottom: y(66) };
+            round_fill(dc, tile, mix(p.bg, accent, 0.28), sc(24) as f32);
+            SelectObject(dc, fonts.art);
+            text(dc, "\u{EA8F}", tile, accent, DT_CENTER); // the bell
+            let right = w - sc(22);
+            SelectObject(dc, fonts.small);
+            let app = if app.trim().is_empty() { t!("Уведомление", "Notification", ja: "通知", pt: "Notificação", zh: "通知", es: "Notificación", de: "Benachrichtigung", fr: "Notification", tr: "Bildirim", tw: "通知") } else { app.as_str() };
+            text(dc, app, RECT { left: sc(78), top: y(14), right: right - sc(50), bottom: y(32) }, dim, DT_LEFT);
+            text(dc, &time, RECT { left: right - sc(60), top: y(14), right, bottom: y(32) }, dim, DT_RIGHT);
+            SelectObject(dc, fonts.title);
+            SetTextColor(dc, white);
+            let wb = wide(body);
+            let mut r = RECT { left: sc(78), top: y(34), right, bottom: y(74) };
+            DrawTextW(dc, wb.as_ptr(), -1, &mut r, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX);
+        } else if expanded_ish {
             let y = |v: i32| top_pad + sc(v);
             let (pct, ac) = BAT.get();
             let bat_c = if ac { rgb(48, 209, 88) } else if pct <= 15 { rgb(255, 69, 58) } else { dim };
@@ -616,7 +644,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16 & 0xFFFF) as i16 as i32);
             let (w, hh) = ST.with_borrow(|s| (sc(s.w as i32), sc(s.h as i32)));
             let button = (has_controls(hh) && media().is_some()).then(|| media_buttons(w, hh).iter().position(|r| hit(r, x, y))).flatten();
+            let noting = ST.with_borrow(|s| s.note.is_some());
             match button {
+                _ if noting => ST.with_borrow_mut(|s| { s.note = None; s.note_until = 0; }), // a click dismisses the notification
                 Some(i) => crate::quick::media(i as u8),
                 None => ST.with_borrow_mut(|s| {
                     s.pinned = !s.pinned;
@@ -627,25 +657,21 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             0
         }
         WM_RBUTTONUP => {
-            let menu = CreatePopupMenu();
-            if menu.is_null() { return 0; }
+            // the bar's own menu, in the WinRust style, under the island
             let settings = t!("Настройки острова", "Island settings", ja: "アイランドの設定", pt: "Configurações da ilha", zh: "灵动岛设置");
             let fold = t!("Свернуть", "Fold", ja: "たたむ", pt: "Recolher", zh: "收起");
-            AppendMenuW(menu, MF_STRING, 1, wide(settings).as_ptr());
-            AppendMenuW(menu, MF_STRING, 2, wide(fold).as_ptr());
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
-            DestroyMenu(menu);
-            if cmd == 1 { settings::island_settings(); }
-            if cmd != 2 { return 0; }
-            ST.with_borrow_mut(|s| {
-                s.folded = true;
-                s.pinned = false;
-                s.peek_until = 0;
-                s.hover = false;
+            let items = vec![crate::fly::MItem::new(settings.to_string()), crate::fly::MItem::new(fold.to_string())];
+            crate::fly::menu(GetSystemMetrics(SM_CXSCREEN) / 2, None, items, move |cmd| unsafe {
+                if cmd == 0 { settings::island_settings(); return; }
+                ST.with_borrow_mut(|s| {
+                    s.folded = true;
+                    s.pinned = false;
+                    s.peek_until = 0;
+                    s.hover = false;
+                });
+                let h = ST.with_borrow(|s| s.hwnd);
+                SetTimer(h, TIMER, FRAME_MS, None);
             });
-            SetTimer(h, TIMER, FRAME_MS, None);
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -655,6 +681,23 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         }
         _ => DefWindowProcW(h, msg, wp, lp),
     }
+}
+
+/// New notifications: the island opens with the latest (and how many more came with it). False while the island is off
+/// or hidden by a fullscreen app: the caller shows them its own way.
+pub(crate) unsafe fn notify(notes: &[crate::notif::Note]) -> bool {
+    let h = ST.with_borrow(|s| s.hwnd);
+    let Some(last) = notes.last() else { return false };
+    if !on() || h.is_null() || fullscreen_app() { return false; }
+    let more = notes.len() - 1;
+    let app = if more > 0 { format!("{}  +{more}", last.app) } else { last.app.clone() };
+    ST.with_borrow_mut(|s| {
+        s.note = Some((app, last.text.clone()));
+        s.note_until = now() + NOTE_MS;
+        s.folded = false;
+    });
+    wake();
+    true
 }
 
 /// Wakes the island for a change it should show at once (fullscreen came or went); does nothing while it is off.

@@ -733,7 +733,7 @@ mod sh {
                     let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, *id as usize, PCWSTR(t.as_ptr()));
                 }
             }
-            if super::desk() && super::desktop_menu_theme().exists() { popup.apply_shell_theme(); }
+            if !super::menu_native().exists() { popup.apply_shell_theme(); } // the desktop and the windows alike
             let themed = if super::menu::themed_shell_active() {
                 cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed)
             } else { None };

@@ -12,12 +12,8 @@ pub(super) fn zip_menu(h: HWND, paths: &[PathBuf]) {
             (2, t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copia", de: "Kopieren", fr: "Copie", tr: "Kopyala", tw: "複製")),
             (3, t!("Извлечь сюда", "Extract here", ja: "ここに展開", pt: "Extrair aqui", zh: "解压到此处", es: "Extraer aquí", de: "Hier entpacken", fr: "Extraire ici", tr: "Buraya çıkar", tw: "解壓縮至此處")),
         ];
-        for (i, lbl) in items { AppendMenuW(m, MF_STRING, i, w(lbl).as_ptr()); }
-        let mut pt: POINT = std::mem::zeroed();
-        GetCursorPos(&mut pt);
-        let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null());
-        DestroyMenu(m);
-        id
+        for ((i, lbl), glyph) in items.into_iter().zip(["\u{E8E5}", "\u{E8C8}", "\u{E8B7}"]) { menu::item(m, i, glyph, lbl, false); }
+        menu::track(h, m) // painted in the WinRust style; it destroys the menu
     };
     let Some((arc, names)) = zip_names(paths) else { return };
     match id {
@@ -241,9 +237,8 @@ pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
         Err(_) if pinned_row => unsafe {
             // The Shell may not have a menu for a disconnected folder. Its shortcut can still be removed.
             let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, MENU_PIN as usize, w(pins::Action::Unpin.label()).as_ptr());
-            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, h, ptr::null());
-            DestroyMenu(menu);
+            menu::item(menu, MENU_PIN as usize, "\u{E77A}", pins::Action::Unpin.label(), false);
+            let picked = menu::track_at(h, menu, Some(at));
             if picked == MENU_PIN as i32 { edit_pin(h, &path, pins::Action::Unpin); }
         },
         _ => {}
