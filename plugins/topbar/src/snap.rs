@@ -4,13 +4,16 @@
 use super::*;
 
 pub(super) static STICK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF); // 0 off, 1 on, 0xFF not read yet
+static ASSIST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF); // the same for the suggestions after a snap
 thread_local! {
     pub(super) static DRAG_SIZE: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
 }
 
-/// Puts the open, not minimized windows side by side in the work area.
-/// A window dropped with the pointer on the screen edge snaps (Windows 11 style): left / right edge = that half of the monitor's
-/// work area, top edge = maximized. Only resizable windows; without Explorer nothing else does this.
+/// A window dropped in a drop zone snaps, Windows 11 style: along the left / right edge of the monitor's work area to
+/// that half, in a corner to that quarter, along the top edge it is maximized. Only resizable windows, and only when
+/// they were moved (not resized); without Explorer nothing else does this. While the drag lasts snapui.rs previews the
+/// place (#78), and after a half or a quarter it offers the other windows for the rest of the screen.
+/// A drop anywhere else pulls the window to the nearest edges, when sticking is on.
 pub(super) unsafe extern "system" fn snap_proc(_: windows_sys::Win32::UI::Accessibility::HWINEVENTHOOK, ev: u32, w: HWND, id: i32, _: i32, _: u32, _: u32) {
     if id != 0 || w.is_null() {
         return;
@@ -20,42 +23,30 @@ pub(super) unsafe extern "system" fn snap_proc(_: windows_sys::Win32::UI::Access
         // the drag starts: its size, so that the end can tell a move (magnet) from a resize (left alone)
         let r = frame(w);
         DRAG_SIZE.set((r.right - r.left, r.bottom - r.top));
+        snapui::drag_start(w);
         return;
     }
+    let zone = snapui::drag_end(w); // before anything returns: the preview must go with every drag
     if IsWindowVisible(w) == 0 || IsZoomed(w) != 0 {
         return;
     }
-    if stick() && !edge_snap(w) {
+    if let Some((z, area)) = zone {
+        snapui::place(w, z, area, false);
+        snapui::suggest(w, z, area);
+    } else if stick() {
         let r = frame(w);
         if DRAG_SIZE.get() == (r.right - r.left, r.bottom - r.top) {
             magnet_window(w, r);
         }
-        return;
-    }
-    if GetWindowLongW(w, GWL_STYLE) as u32 & WS_THICKFRAME == 0 {
-        return;
-    }
-    let mut pt: POINT = zeroed();
-    GetCursorPos(&mut pt);
-    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    let mut mi: MONITORINFO = zeroed();
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    if GetMonitorInfoW(mon, &mut mi) == 0 {
-        return;
-    }
-    let (m, a) = (mi.rcMonitor, mi.rcWork);
-    let half = (a.right - a.left) / 2;
-    if pt.y <= m.top + 1 {
-        ShowWindow(w, SW_MAXIMIZE);
-    } else if pt.x <= m.left + 1 {
-        SetWindowPos(w, null_mut(), a.left, a.top, half, a.bottom - a.top, SWP_NOZORDER | SWP_NOACTIVATE);
-    } else if pt.x >= m.right - 2 {
-        SetWindowPos(w, null_mut(), a.left + half, a.top, half, a.bottom - a.top, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
 pub(super) fn stick_file() -> PathBuf {
     appdata_file("topbar-stick.txt")
+}
+
+fn assist_file() -> PathBuf {
+    appdata_file("topbar-no-snap-assist.txt")
 }
 
 pub(crate) fn stick() -> bool {
@@ -70,15 +61,17 @@ pub(crate) fn set_stick(on: bool) {
     let _ = std::fs::write(stick_file(), if on { "1" } else { "0" });
 }
 
-/// Would the edge snap above take this drop (the pointer on a screen edge)?
-pub(super) unsafe fn edge_snap(w: HWND) -> bool {
-    let mut pt: POINT = zeroed();
-    GetCursorPos(&mut pt);
-    let mut mi: MONITORINFO = zeroed();
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
-        && GetWindowLongW(w, GWL_STYLE) as u32 & WS_THICKFRAME != 0
-        && (pt.y <= mi.rcMonitor.top + 1 || pt.x <= mi.rcMonitor.left + 1 || pt.x >= mi.rcMonitor.right - 2)
+/// After a snap, offer the other windows for the free part of the screen (#78)? On unless the file says "1".
+pub(crate) fn assist() -> bool {
+    if ASSIST.load(Relaxed) == 0xFF {
+        ASSIST.store(!std::fs::read_to_string(assist_file()).is_ok_and(|s| s.trim() == "1") as u8, Relaxed);
+    }
+    ASSIST.load(Relaxed) == 1
+}
+
+pub(crate) fn set_assist(on: bool) {
+    ASSIST.store(on as u8, Relaxed);
+    let _ = if on { std::fs::remove_file(assist_file()) } else { std::fs::write(assist_file(), "1") };
 }
 
 /// The window's visible frame (without the invisible resize borders Windows 10/11 add around it).
@@ -145,6 +138,7 @@ pub(super) unsafe fn win_num(n: usize) {
     }
 }
 
+/// Puts the open, not minimized windows side by side in the work area.
 pub(super) unsafe fn tile_windows() {
     let wins: Vec<HWND> = BTNS.with_borrow(|b| b.iter().flat_map(|b| b.wins.iter().copied()).filter(|&w| IsIconic(w) == 0).collect());
     if wins.is_empty() {

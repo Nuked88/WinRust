@@ -2,7 +2,7 @@
 //! Windows' own), its rows drawn by us in the palette of the chosen style. The owner window is subclassed only while the
 //! menu is open, so a caller needs no WM_MEASUREITEM / WM_DRAWITEM handling of its own.
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::style::{icon_face, mix, pal, ui_face};
+use crate::style::{Style, icon_face, mix, pal, style, ui_face};
 use std::{cell::{Cell, RefCell}, ptr};
 use windows_sys::Win32::{Foundation::*, Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::Threading::GetCurrentThreadId, UI::{Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU}, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*}};
 
@@ -133,8 +133,9 @@ unsafe fn glyph_text(dc: HDC, s: &str, mut r: RECT, c: u32) {
 }
 
 /// The dark theme frames a menu with a thin square rectangle: a round region two pixels in takes it off, and DWM is
-/// told the window has no border. Every popup of this thread (#32768) is one of the menu's windows.
-unsafe fn shape() {
+/// told the window has no border. Every popup of this thread (#32768) is one of the menu's windows; they are returned.
+/// Windows 98 keeps the popup square: `frame98` draws its raised frame.
+unsafe fn shape() -> Vec<HWND> {
     unsafe extern "system" fn visit(h: HWND, lp: LPARAM) -> i32 {
         let mut class = [0u16; 8];
         let n = GetClassNameW(h, class.as_mut_ptr(), class.len() as i32);
@@ -143,7 +144,7 @@ unsafe fn shape() {
     }
     let mut found: Vec<HWND> = Vec::new();
     EnumThreadWindows(GetCurrentThreadId(), Some(visit), &mut found as *mut _ as LPARAM);
-    for h in found {
+    for &h in &found {
         let mut r: RECT = std::mem::zeroed();
         GetWindowRect(h, &mut r);
         let (wd, ht) = (r.right - r.left, r.bottom - r.top);
@@ -152,9 +153,22 @@ unsafe fn shape() {
         const COLOR_NONE: u32 = 0xFFFF_FFFE;
         DwmSetWindowAttribute(h, BORDER_COLOR, &COLOR_NONE as *const u32 as *const _, 4);
         let d = sc(16);
-        SetWindowRgn(h, CreateRoundRectRgn(2, 2, wd - 1, ht - 1, d, d), TRUE); // the window owns the region
+        SetWindowRgn(h, if style() == Style::Win98 { CreateRectRgn(2, 2, wd - 2, ht - 2) } else { CreateRoundRectRgn(2, 2, wd - 1, ht - 1, d, d) }, TRUE); // the window owns the region
         SHAPED.with_borrow_mut(|s| s.push((h as usize, wd, ht)));
     }
+    found
+}
+
+/// Windows 98 (#101): a menu is a raised window. The popup has no paint of ours, so the frame is drawn with every row, in
+/// the row's own DC (the client area of the popup showing `menu`), just inside the two pixels `shape` cut away.
+unsafe fn frame98(dc: HDC, menu: HMENU, popups: &[HWND]) {
+    if style() != Style::Win98 { return; }
+    let Some(&h) = popups.iter().find(|&&h| SendMessageW(h, MN_GETHMENU, 0, 0) == menu as isize) else { return };
+    let (mut r, mut o): (RECT, POINT) = (std::mem::zeroed(), std::mem::zeroed());
+    GetWindowRect(h, &mut r);
+    ClientToScreen(h, &mut o); // where the client area starts inside the window
+    let (ox, oy) = (o.x - r.left, o.y - r.top);
+    crate::style::frame(dc, RECT { left: 2 - ox, top: 2 - oy, right: r.right - r.left - 2 - ox, bottom: r.bottom - r.top - 2 - oy }, 0);
 }
 
 unsafe extern "system" fn sub_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
@@ -180,13 +194,18 @@ unsafe extern "system" fn sub_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         WM_DRAWITEM => {
             let di = &*(lp as *const DRAWITEMSTRUCT);
             let Some(row) = ours(di.CtlType, di.itemData) else { return DefSubclassProc(h, m, wp, lp) };
-            shape();
+            let popups = shape();
             let (dc, r) = (di.hDC, di.rcItem);
             let p = pal();
             fill(dc, r, p.bg, 0);
             if row.sep {
                 let y = (r.top + r.bottom) / 2;
-                fill(dc, RECT { left: r.left + sc(12), top: y, right: r.right - sc(12), bottom: y + 1 }, p.line, 0);
+                if crate::style::bevels() {
+                    crate::style::etched(dc, r.left + sc(12), y, r.right - r.left - 2 * sc(12), true); // classic: an etched rule
+                } else {
+                    fill(dc, RECT { left: r.left + sc(12), top: y, right: r.right - sc(12), bottom: y + 1 }, p.line, 0);
+                }
+                frame98(dc, di.hwndItem as HMENU, &popups);
                 return 1;
             }
             if di.itemState & ODS_SELECTED != 0 && !row.off {
@@ -210,6 +229,7 @@ unsafe extern "system" fn sub_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
             SelectObject(dc, old);
             DeleteObject(ft as HGDIOBJ);
             DeleteObject(fg as HGDIOBJ);
+            frame98(dc, di.hwndItem as HMENU, &popups);
             if row.sub { ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom); } // no system arrow over ours
             1
         }

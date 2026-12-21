@@ -367,26 +367,49 @@ mod sh {
 
     /// Pastes clipboard items without filesystem paths: shell items from portable devices (#160)
     /// and virtual files such as RDP clipboard transfers (`FileGroupDescriptorW` + `FileContents`, #617).
-    pub fn paste_items(h: *mut c_void, to: &PathBuf) -> Result<()> {
+    /// Items that were cut are moved, not copied (#2). Returns (they were cut, how it went: see `finish`).
+    pub fn paste_items(h: *mut c_void, to: &PathBuf) -> (bool, Result<bool>) {
         unsafe {
-            let data = OleGetClipboard()?;
-            paste_data_object(HWND(h), &data, to)
+            let data = match OleGetClipboard() { Ok(d) => d, Err(e) => return (false, Err(e)) };
+            let cut = is_cut(&data);
+            (cut, paste_data_object(HWND(h), &data, to, cut))
         }
     }
 
-    fn paste_data_object(h: HWND, data: &IDataObject, to: &PathBuf) -> Result<()> {
+    /// `mv`: a move by the shell's own engine, the one behind Explorer's cut and paste. It takes a source item away only
+    /// after that item has arrived (a phone cannot rename across to a disk: the engine copies, then removes), and leaves
+    /// everything else where it was when it fails or is stopped. Nothing is ever deleted here.
+    fn paste_data_object(h: HWND, data: &IDataObject, to: &PathBuf, mv: bool) -> Result<bool> {
         unsafe {
             let dest = item(to)?;
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             fo.SetOwnerWindow(h)?;
             fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?; // a taken name is asked about, like Explorer (#433)
-            if fo.CopyItems(data, &dest).is_ok() {
-                return fo.PerformOperations();
+            if if mv { fo.MoveItems(data, &dest) } else { fo.CopyItems(data, &dest) }.is_ok() {
+                return finish(&fo);
             }
             if has_virtual_files(data) {
-                return drop_onto_folder(h, data, &dest);
+                // the folder's own drop target: whether it took everything is not known, so a cut is never called done
+                return drop_onto_folder(h, data, &dest).map(|()| false);
             }
             Err(DV_E_FORMATETC.into())
+        }
+    }
+
+    /// The user stopped it in the shell's own box: nothing to report.
+    fn stopped(e: HRESULT) -> bool {
+        e == COPYENGINE_E_USER_CANCELLED || e == E_ABORT || e == ERROR_CANCELLED.to_hresult()
+    }
+
+    /// Runs what was queued. Ok(true): all of it was done. Ok(false): some of it was stopped or skipped in the shell's
+    /// own boxes. Err: it failed otherwise. In the last two cases whatever was not done is untouched.
+    fn finish(fo: &IFileOperation) -> Result<bool> {
+        unsafe {
+            match fo.PerformOperations() {
+                Ok(()) => Ok(fo.GetAnyOperationsAborted().is_ok_and(|b| !b.as_bool())), // unknown counts as not done
+                Err(e) if stopped(e.code()) => Ok(false),
+                Err(e) => Err(e),
+            }
         }
     }
 
@@ -412,8 +435,8 @@ mod sh {
     /// Copy / move into `to`, or recycle. Must not be called while ST is borrowed (the shell pumps messages).
     /// A name that is taken in `to` gets Explorer's own box (replace, skip, decide for each); a copy into the folder it came
     /// from still becomes "name - Copy". Renaming every clash on the quiet doubled folders and left the old file under the
-    /// name people open (#433).
-    pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<()> {
+    /// name people open (#433). The result is `finish`'s.
+    pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<bool> {
         unsafe {
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             fo.SetOwnerWindow(HWND(h))?;
@@ -431,7 +454,7 @@ mod sh {
                     _ => fo.DeleteItem(&it, None)?,
                 }
             }
-            fo.PerformOperations()
+            finish(&fo)
         }
     }
 
@@ -529,6 +552,9 @@ mod sh {
         }
     }
 
+    /// Cut, not copied: Explorer's marker on the data object.
+    fn is_cut(o: &IDataObject) -> bool { preferred_drop_effect(o).is_some_and(|v| v & DROPEFFECT_MOVE.0 != 0) }
+
     /// What is on the system clipboard as files: (paths, cut?). None = no files there.
     /// Something Paste can take: files, shell items such as a phone's (#160), or virtual files such as RDP's (#617).
     /// Without any of them it is greyed out (#438).
@@ -545,8 +571,7 @@ mod sh {
         unsafe {
             let o = OleGetClipboard().ok()?;
             let paths = hdrop_paths(&o).ok().filter(|p| !p.is_empty())?;
-            let cut = preferred_drop_effect(&o).is_some_and(|v| v & DROPEFFECT_MOVE.0 != 0);
-            Some((paths, cut))
+            Some((paths, is_cut(&o)))
         }
     }
 
@@ -871,11 +896,28 @@ mod sh {
     }
 
     #[implement(IDropTarget)]
-    struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, lit: std::cell::Cell<isize>, helper: Option<IDropTargetHelper> }
+    struct DropT { main: isize, own: isize, dragged: std::cell::RefCell<Vec<PathBuf>>, items: std::cell::Cell<bool>, lit: std::cell::Cell<isize>, helper: Option<IDropTargetHelper> }
 
     /// Same drive moves, another drive copies, Ctrl forces a copy, like Explorer.
     fn copies(k: MODIFIERKEYS_FLAGS, from: Option<&PathBuf>, to: &std::path::Path) -> bool {
         k.0 & 8 != 0 || from.and_then(|p| p.components().next()) != to.components().next() // 8 = MK_CONTROL
+    }
+
+    /// Dragged things without paths (a phone's, #2) are copied; Shift alone asks for a move, when the source allows one.
+    fn moves_items(k: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> bool {
+        k.0 & 12 == 4 && allowed.0 & DROPEFFECT_MOVE.0 != 0 // 4 = MK_SHIFT, 8 = MK_CONTROL
+    }
+
+    /// Shell items without paths: a drag out of a phone has no CF_HDROP.
+    fn pathless(o: &IDataObject) -> bool { hdrop_paths(o).is_err() && has_format(o, w!("Shell IDList Array")) }
+
+    /// Some item of `data` is `to` itself or already sits in it: a drop there has nothing to do (a copy would double it).
+    fn in_place(data: &IDataObject, to: &PathBuf) -> bool {
+        unsafe {
+            let same = |a: &IShellItem, b: &IShellItem| a.Compare(b, SICHINT_CANONICAL.0 as u32).is_ok_and(|order| order == 0);
+            let (Ok(dest), Ok(all)) = (item(to), SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(data)) else { return false };
+            (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.GetItemAt(i).ok()).any(|it| same(&it, &dest) || it.GetParent().is_ok_and(|p| same(&p, &dest)))
+        }
     }
 
     /// What a drop onto `to` really has to do: nothing for a folder onto itself, or a move into the folder it is in.
@@ -936,6 +978,7 @@ mod sh {
             unsafe {
                 *e = match to {
                     None => DROPEFFECT_NONE,
+                    Some(to) if self.items.get() => if super::is_bin(&to) { DROPEFFECT_NONE } else if moves_items(k, *e) { DROPEFFECT_MOVE } else { DROPEFFECT_COPY },
                     Some(to) if super::is_bin(&to) => DROPEFFECT_MOVE,
                     Some(to) if copies(k, self.dragged.borrow().first(), &to) => DROPEFFECT_COPY,
                     Some(_) => DROPEFFECT_MOVE,
@@ -948,11 +991,31 @@ mod sh {
                 unsafe { let _ = h.Drop(obj, &p, eff); }
             }
         }
+
+        /// A drop of things without paths (a phone's, #2): the shell's engine copies them, or moves them with Shift.
+        /// The source is never told "move": the engine has taken away what it moved, nobody deletes anything after it.
+        fn drop_items(&self, o: &Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, to: &PathBuf, e: *mut DROPEFFECT) -> Result<()> {
+            let data = o.ok()?;
+            let mv = moves_items(k, unsafe { *e });
+            if super::is_bin(to) || in_place(data, to) {
+                unsafe { *e = DROPEFFECT_NONE };
+                self.notify_drop(o, pt, DROPEFFECT_NONE);
+                return Ok(());
+            }
+            let eff = if mv { DROPEFFECT_NONE } else { DROPEFFECT_COPY };
+            unsafe { *e = eff };
+            self.notify_drop(o, pt, eff);
+            let went = paste_data_object(HWND(self.main as *mut c_void), data, to, mv);
+            if let (true, Err(e)) = (mv, &went) { super::move_failed(self.main as _, e); }
+            unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0)); }
+            went.map(|_| ())
+        }
     }
 
     impl IDropTarget_Impl for DropT_Impl {
         fn DragEnter(&self, o: Ref<'_, IDataObject>, k: MODIFIERKEYS_FLAGS, pt: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
             *self.dragged.borrow_mut() = o.ok().and_then(hdrop_paths).unwrap_or_default();
+            self.items.set(o.ok().is_ok_and(pathless));
             unsafe {
                 self.offer(k, pt, e);
                 if let (Some(h), Ok(obj)) = (&self.helper, o.ok()) {
@@ -989,6 +1052,7 @@ mod sh {
                 self.notify_drop(&o, pt, DROPEFFECT_NONE);
                 return Ok(());
             };
+            if pathless(o.ok()?) { return self.drop_items(&o, k, pt, &to, e); }
             let paths = hdrop_paths(o.ok()?)?;
             if super::is_bin(&to) {
                 // onto the Recycle Bin icon: into the bin, undoable, like Explorer
@@ -1023,7 +1087,7 @@ mod sh {
 
     pub fn register_drop(list: *mut c_void, main: isize) -> Result<()> {
         let helper = unsafe { CoCreateInstance::<_, IDropTargetHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
-        let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), lit: std::cell::Cell::new(-1), helper }.into();
+        let t: IDropTarget = DropT { main, own: list as isize, dragged: Default::default(), items: Default::default(), lit: std::cell::Cell::new(-1), helper }.into();
         unsafe { RegisterDragDrop(HWND(list), &t) }
     }
 
@@ -1106,6 +1170,23 @@ mod sh {
             let list = || vec![p(r"C:\a"), p(r"C:\a\x.txt"), p(r"C:\b\y.txt")];
             assert_eq!(super::to_do(list(), &to, false), [p(r"C:\b\y.txt")]);
             assert_eq!(super::to_do(list(), &to, true), [p(r"C:\a\x.txt"), p(r"C:\b\y.txt")]); // Ctrl: a copy next to it
+        }
+
+        #[test]
+        fn pathless_items_move_only_with_shift_and_only_if_allowed() {
+            use windows::Win32::System::{Ole::*, SystemServices::MODIFIERKEYS_FLAGS};
+            let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+            assert!(!super::moves_items(MODIFIERKEYS_FLAGS(0), all)); // a plain drop copies: the phone keeps its files
+            assert!(super::moves_items(MODIFIERKEYS_FLAGS(4), all));
+            assert!(!super::moves_items(MODIFIERKEYS_FLAGS(8), all) && !super::moves_items(MODIFIERKEYS_FLAGS(12), all)); // Ctrl, Ctrl+Shift
+            assert!(!super::moves_items(MODIFIERKEYS_FLAGS(4), DROPEFFECT_COPY)); // the source offers no move
+        }
+
+        #[test]
+        fn only_the_users_own_stop_is_quiet() {
+            use windows::Win32::{Foundation::*, UI::Shell::COPYENGINE_E_USER_CANCELLED};
+            assert!(super::stopped(COPYENGINE_E_USER_CANCELLED) && super::stopped(E_ABORT) && super::stopped(windows::core::HRESULT(0x800704C7_u32 as i32)));
+            assert!(!super::stopped(E_ACCESSDENIED) && !super::stopped(E_FAIL) && !super::stopped(DV_E_FORMATETC));
         }
 
         #[test]
@@ -1230,7 +1311,7 @@ mod sh {
             assert!(copy_items_hr.is_err(), "expected IFileOperation::CopyItems to reject virtual FileGroupDescriptorW data");
 
             // Verify paste_data_object succeeds and materializes both files and subdirectories
-            super::paste_data_object(HWND::default(), &data, &dir).expect("paste_data_object should transfer virtual files");
+            super::paste_data_object(HWND::default(), &data, &dir, false).expect("paste_data_object should transfer virtual files");
             assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"from rdp");
             assert_eq!(std::fs::read(dir.join("sub").join("nested.txt")).unwrap(), b"nested payload");
 
@@ -1242,7 +1323,8 @@ mod sh {
                 items: vec![],
             }.into();
             assert!(!super::has_virtual_files(&empty_data));
-            assert!(super::paste_data_object(HWND::default(), &empty_data, &dir).is_err());
+            assert!(super::paste_data_object(HWND::default(), &empty_data, &dir, false).is_err());
+            assert!(super::paste_data_object(HWND::default(), &empty_data, &dir, true).is_err()); // a cut of nothing is refused, not "moved"
 
             let _ = std::fs::remove_dir_all(&dir);
         }

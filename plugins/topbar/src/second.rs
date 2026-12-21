@@ -335,6 +335,8 @@ unsafe fn paint(hwnd: HWND) {
     fill(dc, cr, pal().bg, 0);
     let edge = if at_top() { cr.bottom - 1 } else { 0 };
     fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
+    // classic (#101): the raised edge toward the windows, as on the primary bar (the frame's other sides lie outside)
+    i18n::style::frame(dc, RECT { left: -8, top: if at_top() { -8 } else { 0 }, right: cr.right + 8, bottom: cr.bottom + if at_top() { 0 } else { 8 } }, 0);
     let bg = background(bits, cr.right, cr.bottom);
 
     let (top, bot) = (sc(4), cr.bottom - sc(4));
@@ -361,6 +363,7 @@ unsafe fn paint(hwnd: HWND) {
             } else if labeled {
                 fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
             }
+            task_bevel(dc, r, i, !b.wins.is_empty(), att || act || hot == i as i32 || labeled, false, act);
             if i == 0 {
                 // four tiles, about as large as the app icons
                 let (t, g, cx) = (sc(10), sc(2).max(1), (r.left + r.right) / 2);
@@ -426,6 +429,10 @@ unsafe fn paint(hwnd: HWND) {
     text(dc, &tm, RECT { bottom: mid + sc(1), ..cb }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    if style() == Style::Win98 {
+        // one sunken well from the tray icons to the clock, as on the primary bar
+        i18n::style::bevel_thin(dc, RECT { left: cell(0).left - sc(2), top: top - sc(1), right: cb.right + sc(2), bottom: bot + sc(1) }, false, 0);
+    }
 
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);
     SelectObject(dc, of);

@@ -234,6 +234,7 @@ pub(crate) unsafe fn paint(dc: HDC, x0: i32, top: i32, bot: i32) {
     for (i, s) in t.iter().enumerate() {
         let w = ws.get(i).copied().unwrap_or(0);
         fill(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, mix(pal().bg, pal().hover, 0.8), sc(8));
+        i18n::style::bevel_thin(dc, RECT { left: x, top: pt, right: x + w, bottom: pb }, false, sc(8)); // classic: a status pane
         SelectObject(dc, f_small);
         text(dc, s, RECT { left: x, top: pt, right: x + w, bottom: pb }, pal().text, DT_CENTER);
         x += w + sc(GAP);

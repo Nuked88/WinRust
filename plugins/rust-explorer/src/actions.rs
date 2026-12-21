@@ -53,16 +53,37 @@ pub(super) fn rename_new(name: Option<String>) {
 /// same drive (a rename), shell items, and folders that need elevation go through the shell.
 pub(super) fn paste(h: HWND, dir: &PathBuf) {
     if zipx::split_zip(dir).is_some() { return; } // an archive is read-only here
-    // shortcut: "cut" on a phone pastes as a copy, the originals stay
-    let Some((paths, cut)) = sh::clip_get() else { let _ = sh::paste_items(h, dir); return };
+    let Some((paths, cut)) = sh::clip_get() else {
+        // no paths: a phone's items (#160) or virtual files (#617). What was cut there is moved by the shell (#2)
+        let (cut, went) = sh::paste_items(h, dir);
+        if cut { moved(h, went); }
+        return;
+    };
     // a name already in `dir` goes to the shell, which asks what to do with it; our copier would only rename (#433)
     let fast = jobs::can_fast_copy(&paths, dir) && !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && !jobs::clashes(&paths, dir) && jobs::writable(dir);
     if fast && !jobs::busy() {
         jobs::copy(h as isize, paths, dir.clone(), cut);
     } else {
-        let _ = sh::fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
+        let went = sh::fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
+        if cut && sh::is_portable(dir) { return moved(h, went); } // onto a phone: the same care as off it
     }
     if cut { sh::clip_clear(); }
+}
+
+/// The end of a move the shell made to or from a place without paths (a phone, #2). The shell takes a source away only
+/// after it has arrived, so what did not move is still there: the cut stays on the clipboard for another try unless
+/// everything went.
+fn moved(h: HWND, went: windows::core::Result<bool>) {
+    match went {
+        Ok(true) => sh::clip_clear(),
+        Ok(false) => {} // stopped or skipped in the shell's own boxes
+        Err(e) => move_failed(h, &e),
+    }
+}
+
+/// The shell refused a move or gave up on it without a box of its own.
+pub(super) fn move_failed(h: HWND, e: &windows::core::Error) {
+    warn(h, &tf!("Не удалось переместить: {}\n\nВсё, что не перемещено, осталось на прежнем месте.", "Could not move: {}\n\nWhatever was not moved is still where it was.", pt: "Não foi possível mover: {}\n\nO que não foi movido continua onde estava.", es: "No se pudo mover: {}\n\nLo que no se movió sigue donde estaba.", de: "Verschieben fehlgeschlagen: {}\n\nWas nicht verschoben wurde, liegt noch am alten Ort.", fr: "Déplacement impossible : {}\n\nCe qui n’a pas été déplacé est resté à sa place.", e));
 }
 
 /// True while the window shows the inside of a .zip: read-only, its rows are no files on disk.

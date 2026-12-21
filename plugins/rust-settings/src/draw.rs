@@ -199,16 +199,19 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let v = anim::knob(key, on == Some(true));
                 let track = if on.is_none() { mix(t.card, t.off, 0.5) } else { mix(t.off, t.accent, v) };
                 shape(mem, RECT { left: l, top: tp, right: l + w, bottom: tp + h }, track, rd(h));
+                winrust_common::style::bevel(mem, RECT { left: l, top: tp, right: l + w, bottom: tp + h }, false, rd(h)); // classic (#101): a sunken groove, a raised knob
                 let k = h - p(4);
                 let kw = k + (p(6) as f32 * pr) as i32;
                 let kx = l + p(2) + ((w - p(4) - kw) as f32 * v).round() as i32;
                 shape(mem, RECT { left: kx, top: tp + p(2), right: kx + kw, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
+                winrust_common::style::bevel(mem, RECT { left: kx, top: tp + p(2), right: kx + kw, bottom: tp + p(2) + k }, true, rd(k));
             };
             shape(mem, rc, t.bg, 0);
             // sidebar: one surface with the title bar, a hairline to the content
             winrust_common::style::backdrop(mem, RECT { left: p(SIDE), ..rc }, a.dpi as f32 / 96.0);
             shape(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 0);
             shape(mem, RECT { left: p(SIDE), top: 0, right: p(SIDE) + 1, bottom: ch }, t.sep, 0);
+            winrust_common::style::etched(mem, p(SIDE) - 1, 0, ch, false); // classic: the hairline is etched
             for (i, pg) in a.pages.iter().enumerate() {
                 let r = RECT { left: p(10), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
                 let sel = i == a.page;
@@ -217,6 +220,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 let lit = sv.max(hv * 0.6);
                 if lit > 0.01 || pr > 0.01 {
                     shape(mem, r, mix(mix(t.side, t.sel, lit), 0, 0.08 * pr), rd(8));
+                    winrust_common::style::bevel_thin(mem, r, !sel && pr <= 0.01, rd(8)); // classic: a flat button, down when chosen
                 }
                 let (glyph, tile) = ICONS.get(i).copied().unwrap_or(("", t.dim));
                 let s = p(26) - (p(3) as f32 * pr).round() as i32;
@@ -263,6 +267,11 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 }
                 if let Row::Header(s) = row {
                     text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);
+                    if winrust_common::style::bevels() {
+                        // classic: an etched rule runs on from the title to the column's edge, as on a group box
+                        let x = cl + p(16) + text_width(mem, section, s) + p(8);
+                        winrust_common::style::etched(mem, x, r.bottom - p(19), cr - p(4) - x, true);
+                    }
                     continue;
                 }
                 let clip = reveal.map(|b| {
@@ -433,17 +442,27 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         shape(mem, RECT { left: l, top: cy - h / 2, right: rt, bottom: cy + h / 2 }, t.off, rd(h));
                         let x = l + ((rt - l) as f32 * v.unwrap_or(0.0)) as i32;
                         shape(mem, RECT { left: l, top: cy - h / 2, right: x, bottom: cy + h / 2 }, t.accent, rd(h));
+                        winrust_common::style::bevel_thin(mem, RECT { left: l, top: cy - h / 2, right: rt, bottom: cy + h / 2 }, false, rd(h));
                         if v.is_some() {
                             // the Windows 11 thumb: a ring around an accent dot that grows under the pointer and shrinks while dragged
                             let face = if winrust_common::style::style().light() { rgb(255, 255, 255) } else { mix(t.card, rgb(255, 255, 255), 0.2) };
                             shape(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, t.sep, rd(22));
                             shape(mem, RECT { left: x - p(10), top: cy - p(10), right: x + p(10), bottom: cy + p(10) }, face, rd(20));
+                            winrust_common::style::bevel(mem, RECT { left: x - p(11), top: cy - p(11), right: x + p(11), bottom: cy + p(11) }, true, rd(22));
                             let d = (p(5) as f32 + p(2) as f32 * hv - p(2) as f32 * pr).round() as i32;
                             shape(mem, RECT { left: x - d, top: cy - d, right: x + d, bottom: cy + d }, t.accent, rd(d * 2));
                         }
                         let pct = v.map_or("—".into(), |v| format!("{}%", (v * 100.0).round() as u32));
                         text(mem, body, &pct, RECT { right: l - p(16), ..inner }, t.dim, DT_RIGHT);
                     }
+                }
+                if winrust_common::style::bevels() {
+                    // classic: a group is one sunken field. Each row draws the edge of the whole group clipped to its own
+                    // slot: the sides, and the top or bottom where the group starts or ends
+                    let (sv, o) = (SaveDC(mem), rad + p(4));
+                    IntersectClipRect(mem, r.left, r.top, r.right, r.bottom);
+                    winrust_common::style::bevel(mem, RECT { top: r.top - if first { 0 } else { o }, bottom: r.bottom + if last { 0 } else { o }, ..r }, false, rad * 2);
+                    RestoreDC(mem, sv);
                 }
                 if let Some(sv) = clip {
                     RestoreDC(mem, sv);
@@ -465,13 +484,16 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             let rad = rd(14) * 2;
             if a.pending > 0 {
                 shape(mem, r, t.accent, rad);
+                winrust_common::style::frame(mem, r, rad); // classic: the bar is a raised panel
                 let msg = tf!("Оставить этот режим? Enter: оставить, Esc или {} с: вернуть", "Keep this mode? Enter keeps it, Esc or {} s goes back", ja: "このモードを維持しますか? Enter で維持、Esc または {} 秒後に元に戻ります", pt: "Manter este modo? Enter mantém, Esc ou {} s volta ao anterior", zh: "保留此模式？按 Enter 保留，按 Esc 或 {} s 后还原", es: "¿Mantener este modo? Enter lo mantiene; Esc o {} s lo revierten", de: "Diesen Modus beibehalten? Enter behält ihn, Esc oder {} s kehrt zurück", fr: "Conserver ce mode ? Entrée pour le garder, Échap ou {} s pour revenir en arrière", tr: "Bu mod kalsın mı? Enter ile onayla; Esc veya {} sn sonra geri döner", tw: "要保留此模式嗎？按 Enter 保留，按 Esc 或等待 {} 秒後還原", a.pending);
                 text(mem, body, &msg, RECT { left: r.left + p(18), right: r.right - p(18), ..r }, rgb(255, 255, 255), DT_LEFT);
             } else if let Some(pr) = &a.prompt {
                 shape(mem, r, t.sep, rad);
                 shape(mem, inset(r, 1), t.card, rad);
+                winrust_common::style::frame(mem, r, rad);
                 shape(mem, inset(e, -p(2)), t.accent, rd(8) * 2);
                 shape(mem, e, t.bg, rd(6) * 2);
+                winrust_common::style::bevel(mem, inset(e, -p(2)), false, rd(8) * 2); // classic: the text field is sunken
                 let ask = match pr {
                     Prompt::HotName => t!("Имя сети точки доступа (до 32 байт)", "Hotspot network name (up to 32 bytes)", ja: "ホットスポットのネットワーク名 (32 バイトまで)", pt: "Nome da rede do hotspot (até 32 bytes)", zh: "热点网络名称（最多 32 字节）", es: "Nombre de red del punto de acceso (hasta 32 bytes)", de: "Netzwerkname des Hotspots (bis zu 32 Byte)", fr: "Nom du réseau du point d’accès (32 octets maximum)", tr: "Erişim noktası ağ adı (en fazla 32 bayt)", tw: "熱點網路名稱（最多 32 位元組）").into(),
                     Prompt::HotPass => t!("Новый пароль точки доступа (8–63 символа, латиница)", "New hotspot password (8–63 ASCII characters)", ja: "ホットスポットの新しいパスワード (ASCII 8 ～ 63 文字)", pt: "Nova senha do hotspot (8–63 caracteres ASCII)", zh: "新的热点密码（8–63 个 ASCII 字符）", es: "Nueva contraseña del punto de acceso (8–63 caracteres ASCII)", de: "Neues Hotspot-Kennwort (8–63 ASCII-Zeichen)", fr: "Nouveau mot de passe du point d’accès (8 à 63 caractères ASCII)", tr: "Yeni erişim noktası parolası (8-63 ASCII karakter)", tw: "新熱點密碼（8–63 個 ASCII 字元）").into(),
@@ -493,6 +515,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             } else if let Some(m) = &a.msg {
                 shape(mem, r, t.sep, rad);
                 shape(mem, inset(r, 1), t.card, rad);
+                winrust_common::style::frame(mem, r, rad);
                 let dot = p(8);
                 let cy = (r.top + r.bottom) / 2;
                 shape(mem, RECT { left: r.left + p(18), top: cy - dot / 2, right: r.left + p(18) + dot, bottom: cy + dot / 2 }, if a.connecting.is_some() { t.accent } else { t.dim }, rd(dot));
@@ -512,6 +535,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                 shape(mem, RECT { left: r.left - p(2), top: r.top + p(4), right: r.right + p(2), bottom: r.bottom + p(10) }, mix(t.bg, 0, if light { 0.08 } else { 0.35 }), rad + p(8));
                 shape(mem, r, t.sep, rad);
                 shape(mem, inset(r, 1), t.card, rad);
+                winrust_common::style::frame(mem, r, rad); // classic: the list is a raised menu
                 let saved = SaveDC(mem);
                 IntersectClipRect(mem, r.left, r.top + p(2), r.right, r.bottom - p(2));
                 let off = if down { 0 } else { r.top - pr.top }; // unfolding upward: the items ride with the top edge

@@ -196,6 +196,7 @@ pub(super) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             let screen_bmp = SelectObject(dc, bmp);
             fill(dc, r, pal().line, sc(12));
             fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(12));
+            i18n::style::frame(dc, r, sc(12)); // classic: a raised window
             let over = over_idx();
             let cols = fly_cols(over.len());
             let f = tip_font();

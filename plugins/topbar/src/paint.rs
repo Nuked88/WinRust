@@ -167,6 +167,31 @@ pub(super) unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipDeleteGraphics(g);
 }
 
+/// The classic edge of app button `i` (#101): Start and a `running` app are raised buttons, a pin is flat until the
+/// painter lit it (`lit`: hover, press, the window in front). Down while `pressed`, Start while its panel is open and,
+/// on Windows 98, the window in front (`act`). Nothing in the other styles.
+pub(super) unsafe fn task_bevel(dc: HDC, r: RECT, i: usize, running: bool, lit: bool, pressed: bool, act: bool) {
+    if !i18n::style::bevels() {
+        return;
+    }
+    let down = pressed || (i == 0 && fly::is_open(fly::Kind::Start)) || (act && style() == Style::Win98);
+    if !(i == 0 || running || lit || down) {
+        return;
+    }
+    if !lit && style() == Style::Win98 {
+        fill(dc, r, pal().bg, 0); // a plain button face over the bar's facets
+    }
+    i18n::style::bevel(dc, r, !down, sc(8));
+}
+
+/// The line between two groups of the bar, `len` px from (`x`, `y`): a hairline, etched in the classic styles.
+unsafe fn divider(dc: HDC, x: i32, y: i32, len: i32, horizontal: bool) {
+    if i18n::style::bevels() {
+        return i18n::style::etched(dc, x, y, len, horizontal);
+    }
+    fill(dc, if horizontal { RECT { left: x, top: y, right: x + len, bottom: y + 1 } } else { RECT { left: x, top: y, right: x + 1, bottom: y + len } }, pal().line, 0);
+}
+
 /// Bars lit at time `ms` while charging: 0, 1 … 4, over again.
 pub(super) fn charge_bars(ms: u64) -> i32 {
     (ms / CHARGE_STEP_MS % (CHARGE_BARS as u64 + 1)) as i32
@@ -348,6 +373,7 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4], fade: &Fad
             if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
+            task_bevel(dc, r, i, !b.wins.is_empty(), th > 0.01 || ta > 0.01 || tp > 0.0 || att, tp > 0.0, act);
             if i == 0 {
                 let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
                 let g = sc(1).max(1);
@@ -382,7 +408,7 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4], fade: &Fad
         }
     });
 
-    fill(dc, RECT { left: cx - sc(9), top: l.apps.0 - sc(5), right: cx + sc(9), bottom: l.apps.0 - sc(5) + 1 }, pal().line, 0);
+    divider(dc, cx - sc(9), l.apps.0 - sc(5), 2 * sc(9), true);
 
     let has_chevron = tray::chevron_shown();
     if has_chevron {
@@ -442,6 +468,10 @@ pub(super) unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4], fade: &Fad
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    if style() == Style::Win98 {
+        // the notification area is one sunken well, from the tray icons to the clock (#101)
+        i18n::style::bevel_thin(dc, RECT { left: lft - sc(1), top: l.apps.0 - sc(2), right: rgt + sc(1), bottom: l.clock.1 + sc(2) }, false, 0);
+    }
 }
 
 pub(super) fn key_of(v: impl std::hash::Hash) -> u64 {
@@ -490,6 +520,13 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
     }
     if !at_top() && !vert() {
         fill(dc, RECT { left: 0, top: 1, right: cr.right, bottom: 2 }, mix(pal().bg, pal().text, 0.08), 0);
+    }
+    if i18n::style::bevels() && (style().square() || !dock()) {
+        // classic (#101): the bar is a raised slab. Docked to an edge only the side facing the windows shows: the frame
+        // is drawn around a rectangle whose other three sides lie outside the bar
+        let o = 8;
+        let (l, t, r, b) = if dock() { (0, 0, 0, 0) } else if vert() { if i18n::style::side() == i18n::style::Side::Left { (o, o, 0, o) } else { (0, o, o, o) } } else if at_top() { (o, o, o, 0) } else { (o, 0, o, o) };
+        i18n::style::frame(dc, RECT { left: -l, top: -t, right: cr.right + r, bottom: h + b }, 0);
     }
     dc
 }
@@ -674,6 +711,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             if att {
                 fill(dc, r, mix(pal().bg, pal().accent, 0.4), sc(8));
             }
+            task_bevel(dc, r, i, !b.wins.is_empty(), th > 0.01 || ta > 0.01 || tp > 0.0 || labeled || att, tp > 0.0, act);
             if i == 0 {
                 // Windows logo in four tiles, lit from the top left; grows a little on hover, squeezes on click
                 let t = ((icon_sc(8) as f32) * (1.0 + 0.12 * th) * (1.0 - 0.2 * tp)) as i32;
@@ -728,7 +766,7 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     });
 
     // a hairline between the app buttons and the tray side
-    fill(dc, RECT { left: l.apps.0 - sc(5), top: mid - sc(9), right: l.apps.0 - sc(5) + 1, bottom: mid + sc(9) }, pal().line, 0);
+    divider(dc, l.apps.0 - sc(5), mid - sc(9), 2 * sc(9), false);
 
     // tray apps
     let has_chevron = tray::chevron_shown();
@@ -796,6 +834,10 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     text(dc, &tm, RECT { left: cb.left, top: cb.top, right: cb.right, bottom: mid + sc(1) }, pal().text, DT_CENTER);
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { left: cb.left, top: mid - sc(1), right: cb.right, bottom: cb.bottom }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
+    if style() == Style::Win98 {
+        // the notification area is one sunken well, from the tray icons to the clock (#101)
+        i18n::style::bevel_thin(dc, RECT { left: l.apps.0 - sc(2), top: top - sc(1), right: l.clock.1 + sc(2), bottom: bot + sc(1) }, false, 0);
+    }
     }
 
     present(hwnd, wdc, dc, bits, &bg, cr, alpha);

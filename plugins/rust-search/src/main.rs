@@ -1,7 +1,9 @@
-// rs [-d X] <term>...   search file names on an NTFS volume (reads the MFT; needs an admin shell).
-// rs [-d X] --serve     keep the index in memory, follow the USN journal, answer queries over a named pipe.
+// rs [-d X] <term>...   search file names on the fixed drives. NTFS: reads the MFT (needs an admin shell); FAT32, exFAT,
+//                       ReFS: walks the folders (walk.rs).
+// rs [-d X] --serve     keep the index in memory and current (NTFS: the USN journal; other file systems: a new walk when
+//                       the drive changes), answer queries over a named pipe.
 // With a server running, `rs <term>` answers in milliseconds; without one it scans the volume itself.
-// rs --install / --uninstall   (admin) run the server at every boot as a SYSTEM scheduled task.
+// rs --install / --uninstall   (admin) run the server at every boot as a SYSTEM scheduled task, one per fixed drive.
 use std::{
     env,
     fs::{self, File},
@@ -15,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod common;
+mod walk; // drives that are not NTFS
 use common::*;
 use winrust_common::search::{Exclude, REQUEST_MAX, ask_excluding, excludes, parse_excludes};
 use windows_sys::Win32::{
@@ -27,6 +30,7 @@ use windows_sys::Win32::{
 /// Compact file index. A file's slot is its MFT record number (the low 48 bits of the FRN; the sequence
 /// number is dropped), so lookup is a plain Vec index. Names live in one byte arena instead of one
 /// String each. ~12 bytes per slot + the name bytes, about a third of a HashMap<u64, (u64, String)>.
+/// On a drive that is not NTFS (walk.rs) the slot is a running number instead.
 #[derive(Clone, Copy, Default)]
 #[repr(C, packed(2))] // 10 bytes, not 12: ~3 MB less per 1.6 M slots (the snapshot file keeps its 12-byte slots)
 struct Ent {
@@ -284,7 +288,8 @@ fn journal(h: HANDLE) -> Result<USN_JOURNAL_DATA_V0, String> {
 }
 
 /// The live index plus the journal position it is consistent with. Index and position change together
-/// under one lock, so a snapshot taken under that lock can always be resumed from `usn`.
+/// under one lock, so a snapshot taken under that lock can always be resumed from `usn`. A walked drive has
+/// no journal: `jid` then names the volume (walk.rs) and `usn` stays 0.
 struct Shared {
     idx: Index,
     jid: u64,
@@ -524,8 +529,8 @@ fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, Str
     Ok(Some(SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 }))
 }
 
-fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
-    let sa = pipe_security(allow.as_deref())?;
+/// The index of an NTFS drive, kept current from the journal from now on.
+fn start(drive: char) -> Result<Arc<Mutex<Shared>>, String> {
     let h = open_volume(drive)?;
     let j = journal(h)?; // read the cursor BEFORE scanning so no change is missed
     let t = Instant::now();
@@ -535,11 +540,18 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
         None => (scan(h)?, j.NextUsn, "scanned"),
     };
     unsafe { CloseHandle(h) };
-    eprintln!("{how} {} entries in {:?}, serving {}", idx.len(), t.elapsed(), pipe_name(drive));
+    eprintln!("{how} {} entries in {:?}", idx.len(), t.elapsed());
     let idx = Arc::new(Mutex::new(Shared { idx, jid: j.UsnJournalID, usn, dirty: how == "scanned" }));
-
     let sh = idx.clone();
     thread::spawn(move || maintain(drive, sh));
+    Ok(idx)
+}
+
+fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
+    let sa = pipe_security(allow.as_deref())?;
+    // the pipe appears only once there is an index behind it: until then clients see "no service for this drive"
+    let idx = if walked(drive) { walk::start(drive)? } else { start(drive)? };
+    eprintln!("serving {}", pipe_name(drive));
     let sh = idx.clone();
     thread::spawn(move || loop {
         save(drive, &sh);
@@ -577,13 +589,18 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     }
 }
 
+/// One index of `drive`, for a single run without a service: the MFT of an NTFS volume, a walk of any other.
+fn build(drive: char) -> Result<Index, String> {
+    if walked(drive) { walk::scan(drive) } else { open_volume(drive).and_then(scan) }
+}
+
 /// rs --bench <term>: scan once, then time the query 5 times (separates query cost from pipe/process overhead).
 fn bench(drive: char, args: &[String]) -> Result<(), String> {
     let terms = split_terms(&args.join(" "));
     if terms.is_empty() {
         return Err("usage: rs --bench <term>".into());
     }
-    let idx = scan(open_volume(drive)?)?;
+    let idx = build(drive)?;
     for _ in 0..5 {
         let t = Instant::now();
         let (_, total) = query(&idx, drive, &terms, &[]);
@@ -628,8 +645,9 @@ fn task_script(drives: &[char], exe: &str, sid: &str) -> String {
     )
 }
 
-/// Runs `rs --serve` for every fixed NTFS drive at boot, as SYSTEM, from Program Files (admin-only writable:
-/// a SYSTEM task must never run a binary from a user-writable folder). The installing user gets the pipes.
+/// Runs `rs --serve` for every fixed drive (NTFS or not: `fixed_drives`) at boot, as SYSTEM, from Program Files
+/// (admin-only writable: a SYSTEM task must never run a binary from a user-writable folder). The installing user gets
+/// the pipes.
 fn install() -> Result<(), String> {
     // the installer passes the signed-in user's SID when UAC was answered with another administrator
     let (sid, who) = match env::var(winrust_common::reg::SID_ENV).ok().filter(|s| winrust_common::reg::valid_sid(s)) {
@@ -642,9 +660,9 @@ fn install() -> Result<(), String> {
     if !winrust_common::reg::valid_sid(&sid) {
         return Err(format!("cannot determine your SID from: {who}"));
     }
-    let drives = fixed_ntfs_drives();
+    let drives = fixed_drives();
     if drives.is_empty() {
-        return Err("no fixed NTFS drives found".into());
+        return Err("no fixed drives found".into());
     }
     let _ = ps(&format!("Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | Stop-ScheduledTask; Start-Sleep 1"));
     let dir = install_dir();
@@ -746,10 +764,10 @@ fn main() {
     if answered {
         return;
     }
-    // No service anywhere: scan the volume(s) ourselves (needs an admin shell).
-    for d in explicit.map_or_else(fixed_ntfs_drives, |d| vec![d]).into_iter().filter(|&d| !rules.iter().any(|r| r.hides_drive(d))) {
+    // No service anywhere: scan the volume(s) ourselves (NTFS needs an admin shell, a walked drive does not).
+    for d in explicit.map_or_else(fixed_drives, |d| vec![d]).into_iter().filter(|&d| !rules.iter().any(|r| r.hides_drive(d))) {
         let t = Instant::now();
-        let idx = open_volume(d).and_then(scan).unwrap_or_else(|e| {
+        let idx = build(d).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
         });

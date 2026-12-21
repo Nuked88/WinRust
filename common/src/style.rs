@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW, RegisterWindowMessageW};
+use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::HDC, UI::WindowsAndMessaging::{HWND_BROADCAST, PostMessageW, RegisterWindowMessageW}};
 
 mod windows_looks;
 pub use windows_looks::{WindowsLooks, following_windows, refresh_windows_look, set_windows_looks, windows_looks};
@@ -59,6 +59,10 @@ impl Style {
     /// Dark text on a light background.
     pub fn light(self) -> bool {
         matches!(self, Style::Road | Style::Win98 | Style::Win11Light)
+    }
+    /// 3D edges on buttons, fields and frames (see `bevel`).
+    pub fn bevels(self) -> bool {
+        matches!(self, Style::Win98 | Style::Win7)
     }
 }
 
@@ -631,6 +635,197 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     ch(0) | ch(8) << 8 | ch(16) << 16
 }
 
+/// The classic styles draw 3D edges (#101): Windows 98 its two-tone bevels, Windows 7 a soft glass rim. In every other
+/// style `bevel`, `bevel_thin`, `frame` and `etched` draw nothing, so a painter may call them right after its fill.
+pub fn bevels() -> bool {
+    style().bevels()
+}
+
+/// Windows 98's edge colours: highlight, light, shadow (the palette's line colour), dark shadow.
+fn edge98() -> [u32; 4] {
+    [rgb(255, 255, 255), mix(pal().bg, rgb(255, 255, 255), 0.5), pal().line, rgb(0, 0, 0)]
+}
+
+fn inset(r: RECT, d: i32) -> RECT {
+    RECT { left: r.left + d, top: r.top + d, right: r.right - d, bottom: r.bottom - d }
+}
+
+unsafe fn solid(dc: HDC, r: RECT, c: u32) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect};
+    unsafe {
+        let b = CreateSolidBrush(c);
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+    }
+}
+
+/// A one pixel ring just inside `r` (right / bottom exclusive): `tl` along the top and left, `br` along the bottom and
+/// right; the two corners where they meet go to `br`, as DrawEdge lays them.
+unsafe fn ring98(dc: HDC, r: RECT, tl: u32, br: u32) {
+    if r.right - r.left < 2 || r.bottom - r.top < 2 {
+        return;
+    }
+    unsafe {
+        solid(dc, RECT { right: r.right - 1, bottom: r.top + 1, ..r }, tl);
+        solid(dc, RECT { right: r.left + 1, bottom: r.bottom - 1, ..r }, tl);
+        solid(dc, RECT { top: r.bottom - 1, ..r }, br);
+        solid(dc, RECT { left: r.right - 1, ..r }, br);
+    }
+}
+
+/// What `rim7` adds inside its dark hairline.
+#[derive(Clone, Copy, PartialEq)]
+enum Rim {
+    Button, // a light catch under the top edge and the glass sheen over the upper half
+    Raised, // the light catch alone
+    Sunken, // a shadow under the top edge
+    Frame,  // a light hairline all the way round, inside the dark one
+}
+
+/// A COLORREF at opacity `a` as a GDI+ colour.
+fn argb(c: u32, a: f32) -> u32 {
+    ((a.clamp(0.0, 1.0) * 255.0) as u32) << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255)
+}
+
+/// The Windows 7 edge of `r`: a dark hairline along its outline (`rad` = corner diameter of the fill under it), all of it
+/// inside `r`. Needs GDI+ started by the program, as `backdrop` does.
+unsafe fn rim7(dc: HDC, r: RECT, rad: i32, kind: Rim) {
+    use windows_sys::Win32::Graphics::GdiPlus::*;
+    let (x, y, w, h) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if w < 4.0 || h < 4.0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = std::ptr::null_mut();
+    if unsafe { GdipCreateFromHDC(dc, &mut g) } != 0 || g.is_null() {
+        return;
+    }
+    let d = (rad.max(0) as f32).min(w).min(h);
+    // the outline `i` px inside the rectangle; at i = 0.5, 1.5 it runs through pixel centres, so a 1 px pen stays crisp
+    let path = |i: f32| unsafe {
+        let (x, y, w, h, d) = (x + i, y + i, w - 2.0 * i, h - 2.0 * i, d - 2.0 * i);
+        let mut p: *mut GpPath = std::ptr::null_mut();
+        GdipCreatePath(FillModeAlternate, &mut p);
+        if d < 1.0 {
+            GdipAddPathRectangle(p, x, y, w, h);
+        } else {
+            GdipAddPathArc(p, x, y, d, d, 180.0, 90.0);
+            GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0);
+            GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0.0, 90.0);
+            GdipAddPathArc(p, x, y + h - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(p);
+        }
+        p
+    };
+    let stroke = |p: *mut GpPath, c: u32| unsafe {
+        let mut pen: *mut GpPen = std::ptr::null_mut();
+        GdipCreatePen1(c, 1.0, UnitPixel, &mut pen);
+        GdipDrawPath(g, pen, p);
+        GdipDeletePen(pen);
+        GdipDeletePath(p);
+    };
+    let (white, black) = (rgb(255, 255, 255), rgb(0, 0, 0));
+    unsafe {
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+        if kind == Rim::Button {
+            // the sheen: white fading out toward the middle, only over the upper half
+            let (top, half) = (r.top + 1, ((r.bottom - r.top) / 2 - 1).max(1));
+            let mut br: *mut GpLineGradient = std::ptr::null_mut();
+            GdipCreateLineBrushI(&Point { X: r.left, Y: top }, &Point { X: r.left, Y: top + half }, argb(white, 0.2), argb(white, 0.04), WrapModeTileFlipXY, &mut br);
+            GdipSetClipRectI(g, r.left, top, r.right - r.left, half, CombineModeIntersect);
+            let p = path(1.0);
+            GdipFillPath(g, br as *mut GpBrush, p);
+            GdipDeletePath(p);
+            GdipResetClip(g);
+            GdipDeleteBrush(br as *mut GpBrush);
+        }
+        stroke(path(0.5), argb(mix(pal().bg, black, 0.55), 1.0));
+        if kind == Rim::Frame {
+            stroke(path(1.5), argb(white, 0.2));
+        } else {
+            // one row under the top edge, between the corners
+            let mut pen: *mut GpPen = std::ptr::null_mut();
+            GdipCreatePen1(if kind == Rim::Sunken { argb(black, 0.3) } else { argb(white, 0.35) }, 1.0, UnitPixel, &mut pen);
+            GdipDrawLine(g, pen, x + d / 2.0 + 1.0, y + 1.5, x + w - d / 2.0 - 1.0, y + 1.5);
+            GdipDeletePen(pen);
+        }
+        GdipDeleteGraphics(g);
+    }
+}
+
+/// The edge of a button, drawn inside `r` over its fill: raised, or sunken for a pressed button and for a text field.
+/// Windows 98: the two pixel bevel (white and light grey against dark grey and black). Windows 7: a dark hairline with
+/// a light catch on top and a glass sheen (`rad` = corner diameter of the fill). Nothing in the other styles.
+///
+/// # Safety
+/// `dc` must be a valid device context for the whole call.
+pub unsafe fn bevel(dc: HDC, r: RECT, raised: bool, rad: i32) {
+    match style() {
+        Style::Win98 => unsafe {
+            let [hi, light, shadow, dark] = edge98();
+            let (outer, inner) = if raised { ((hi, dark), (light, shadow)) } else { ((shadow, hi), (dark, light)) };
+            ring98(dc, r, outer.0, outer.1);
+            ring98(dc, inset(r, 1), inner.0, inner.1);
+        },
+        Style::Win7 => unsafe { rim7(dc, r, rad, if raised { Rim::Button } else { Rim::Sunken }) },
+        _ => {}
+    }
+}
+
+/// The one pixel edge of a flat button (raised under the pointer, sunken when chosen) and of a status well.
+///
+/// # Safety
+/// `dc` must be a valid device context for the whole call.
+pub unsafe fn bevel_thin(dc: HDC, r: RECT, raised: bool, rad: i32) {
+    match style() {
+        Style::Win98 => unsafe {
+            let [hi, _, shadow, _] = edge98();
+            ring98(dc, r, if raised { hi } else { shadow }, if raised { shadow } else { hi });
+        },
+        Style::Win7 => unsafe { rim7(dc, r, rad, if raised { Rim::Raised } else { Rim::Sunken }) },
+        _ => {}
+    }
+}
+
+/// The raised frame of a window, a panel or a menu, inside `r`. Windows 98: light grey and white against dark grey and
+/// black. Windows 7: a dark hairline with a light one inside it.
+///
+/// # Safety
+/// `dc` must be a valid device context for the whole call.
+pub unsafe fn frame(dc: HDC, r: RECT, rad: i32) {
+    match style() {
+        Style::Win98 => unsafe {
+            let [hi, light, shadow, dark] = edge98();
+            ring98(dc, r, light, dark);
+            ring98(dc, inset(r, 1), hi, shadow);
+        },
+        Style::Win7 => unsafe { rim7(dc, r, rad, Rim::Frame) },
+        _ => {}
+    }
+}
+
+/// An etched separator, `len` px long from (`x`, `y`) and two px thick: a shadow line with a light one below it
+/// (horizontal) or to its right.
+///
+/// # Safety
+/// `dc` must be a valid device context for the whole call.
+pub unsafe fn etched(dc: HDC, x: i32, y: i32, len: i32, horizontal: bool) {
+    let (shadow, light) = match style() {
+        Style::Win98 => (edge98()[2], edge98()[0]),
+        Style::Win7 => (mix(pal().bg, rgb(0, 0, 0), 0.45), mix(pal().bg, rgb(255, 255, 255), 0.22)),
+        _ => return,
+    };
+    if len <= 0 {
+        return;
+    }
+    let (dx, dy) = if horizontal { (0, 1) } else { (1, 0) };
+    let (w, h) = if horizontal { (len, 1) } else { (1, len) };
+    unsafe {
+        solid(dc, RECT { left: x, top: y, right: x + w, bottom: y + h }, shadow);
+        solid(dc, RECT { left: x + dx, top: y + dy, right: x + dx + w, bottom: y + dy + h }, light);
+    }
+}
+
 /// The White road background over `r`: faceted ivory triangles, a few of them traced in gold.
 /// Does nothing in the other styles. Needs GDI+ started (GdiplusStartup) by the program.
 ///
@@ -834,6 +1029,15 @@ mod tests {
         assert_eq!(Style::parse(""), Style::Normal);
         assert_eq!(Style::parse("neon"), Style::Normal);
         assert_eq!(PALS.len(), ALL.len());
+    }
+
+    #[test]
+    fn only_the_classic_styles_draw_bevels() {
+        assert!(Style::Win98.bevels() && Style::Win7.bevels());
+        assert_eq!(ALL.iter().filter(|s| s.bevels()).count(), 2);
+        assert_eq!(argb(rgb(1, 2, 3), 1.0), 0xFF01_0203);
+        assert_eq!(argb(rgb(1, 2, 3), 0.0), 0x0001_0203);
+        assert_eq!((inset(RECT { left: 1, top: 2, right: 9, bottom: 8 }, 2).left, inset(RECT { left: 1, top: 2, right: 9, bottom: 8 }, 2).bottom), (3, 6));
     }
 
     #[test]

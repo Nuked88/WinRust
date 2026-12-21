@@ -57,6 +57,7 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
             let base = if on { mix(card, pal().accent, 0.2) } else { card };
             panel(dc, full, base, if on { mix(base, pal().accent, 0.6) } else { edge(base) }, sc(20));
             g(Act::Tile(i as u8), inset(full, 2), base, mix(base, pal().text, 0.05), sc(18));
+            i18n::style::bevel(dc, full, !on, sc(20)); // classic: a tile is a button, held down while its switch is on
             // the round icon badge: lit in the accent when on
             let badge = r(tl + 10, tt + 10, tl + 44, tt + 44);
             fill(dc, badge, if on { pal().accent } else { mix(base, pal().text, 0.12) }, sc(34));
@@ -87,6 +88,7 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
         // sliders sit together on one card
         let n = sliders();
         panel(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n + OUTPUT_H), card, edge(card), sc(24));
+        i18n::style::bevel_thin(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n + OUTPUT_H), true, sc(24));
         let mut y = SL_TOP;
         let b = BRIGHT.get();
         if b >= 0 {
@@ -118,6 +120,7 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
         // the player: what plays now, previous / play-pause / next
         let mc = media_card(w);
         panel(dc, mc, card, edge(card), sc(24));
+        i18n::style::bevel_thin(dc, mc, true, sc(24));
         let m = crate::quick::MEDIA.lock().unwrap().clone();
         let tr = RECT { left: mc.left + sc(16), top: mc.top + sc(9), right: mc.right - sc(16 + 40 * 3 + 4), bottom: mc.top + sc(29) };
         SelectObject(dc, f_semi);
@@ -157,6 +160,7 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
         if pct >= 0 {
             let pill = r(16, h - 48, 102, h - 12);
             panel(dc, pill, card, edge(card), sc(36));
+            i18n::style::bevel_thin(dc, pill, false, sc(36)); // classic: a status pane
             SelectObject(dc, f_glyph);
             text(dc, if ac { "\u{E83E}" } else { "\u{E83F}" }, r(26, h - 48, 50, h - 12), if ac { GOOD } else if pct <= 15 { BAD } else { pal().text }, DT_CENTER);
             SelectObject(dc, f_semi);
@@ -166,6 +170,7 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
         let hg = over == Some(Act::Settings("ms-settings:"));
         panel(dc, gear, card, edge(card), sc(40));
         g(Act::Settings("ms-settings:"), inset(gear, 1), card, if hg { mix(card, pal().accent, 0.18) } else { mix(card, pal().text, 0.08) }, sc(38));
+        i18n::style::bevel(dc, gear, true, sc(40));
         SelectObject(dc, f_glyph);
         text(dc, "\u{E713}", gear, if hg { pal().accent } else { pal().text }, DT_CENTER);
 }
@@ -207,12 +212,13 @@ pub(super) unsafe fn paint_cal(dc: HDC, w: i32, f_txt: HFONT, f_small: HFONT, f_
             }
         }
         // reminders for the picked day
-        fill(dc, r(16, CAL_H - 2, w - 16, CAL_H - 1), pal().line, 0);
+        hairline(dc, r(16, CAL_H - 2, w - 16, CAL_H - 1));
         SelectObject(dc, f_semi);
         let rems = crate::rem::on_day(picked);
         text(dc, &format!("{} · {} {}", t!("Напоминания", "Reminders", ja: "リマインダー", pt: "Lembretes", zh: "提醒"), picked.2, month_title(picked.0, picked.1)), r(20, CAL_H + 6, w - 20, CAL_H + 34), pal().text, DT_LEFT);
         let (inp, add) = (rem_input(w), rem_add(w));
         fill(dc, inp, mix(card, pal().text, 0.06), sc(10));
+        i18n::style::bevel(dc, inp, false, sc(10)); // classic: a text field is sunken
         SelectObject(dc, f_small);
         let typed = REM_TEXT.with_borrow(|t| t.clone());
         let inner = RECT { left: inp.left + sc(10), right: inp.right - sc(8), ..inp };
@@ -223,6 +229,7 @@ pub(super) unsafe fn paint_cal(dc: HDC, w: i32, f_txt: HFONT, f_small: HFONT, f_
         }
         fill(dc, add, pal().accent, sc(10)); // g() only paints while hovered, so the button itself is drawn first
         g(Act::RemAdd, add, pal().accent, mix(pal().accent, pal().text, 0.25), sc(10));
+        i18n::style::bevel(dc, add, true, sc(10));
         text(dc, t!("Добавить", "Add", ja: "追加", pt: "Add", zh: "添加"), add, pal().bg, DT_CENTER);
         if REM_PAST.get() {
             text(dc, t!("Это время уже прошло: выберите другое", "That time has already passed: pick a later one", ja: "その時刻は過ぎています: 後の時刻を指定してください", pt: "Esse horário já passou: escolha um mais tarde", zh: "该时间已过：请选择之后的时间"), r(20, CAL_H + 74, w - 20, CAL_H + 100), WARN, DT_LEFT);
@@ -242,7 +249,7 @@ pub(super) unsafe fn paint_cal(dc: HDC, w: i32, f_txt: HFONT, f_small: HFONT, f_
             text(dc, &format!("+{}", rems.len() - REM_ROWS), r(20, CAL_H + 74 + 30 * REM_ROWS as i32 - 4, w - 20, CAL_H + REM_H), pal().dim, DT_RIGHT);
         }
         // notifications
-        fill(dc, r(16, NOTE_Y - 2, w - 16, NOTE_Y - 1), pal().line, 0);
+        hairline(dc, r(16, NOTE_Y - 2, w - 16, NOTE_Y - 1));
         SelectObject(dc, f_semi);
         text(dc, t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知", es: "Notificaciones", de: "Benachrichtigungen", tr: "Bildirimler", tw: "通知", ko: "알림"), r(20, NOTE_Y + 6, w - 120, NOTE_Y + 34), pal().text, DT_LEFT);
         let list = crate::notif::LIST.lock().unwrap().clone();
@@ -324,10 +331,12 @@ pub(super) unsafe fn paint_wifi(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
         let ts = ease(hv(1_500_000, on));
         let swh = sw.bottom - sw.top;
         fill(dc, sw, mix(mix(card, pal().text, 0.18), pal().accent, ts), swh);
+        i18n::style::bevel_thin(dc, sw, false, swh);
         let kr = swh / 2 - sc(2);
         let kx = sw.left + swh / 2 + ((sw.right - sw.left - swh) as f32 * ts) as i32;
         let ky = (sw.top + sw.bottom) / 2;
         fill(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, rgb(255, 255, 255), 2 * kr);
+        i18n::style::bevel(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, true, 2 * kr);
         let rs = rects(k);
         let pass = PASS.with_borrow(|p| p.clone());
         if let Some((i, p)) = pass {
@@ -336,6 +345,7 @@ pub(super) unsafe fn paint_wifi(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
             text(dc, &tf!("Пароль для «{name}»", "Password for “{name}”", ja: "「{name}」のパスワード", pt: "Senha de “{name}”", zh: "“{name}”的密码", es: "Contraseña para «{name}»", de: "Kennwort für „{name}“", fr: "Mot de passe de « {name} »", tr: "\"{name}\" parolası", tw: "「{name}」的密碼"), r(18, 62, w - 18, 84), pal().text, DT_LEFT);
             fill(dc, r(16, 90, w - 16, 128), pal().accent, sc(10));
             fill(dc, r(18, 92, w - 18, 126), card, sc(8));
+            i18n::style::bevel(dc, r(16, 90, w - 16, 128), false, sc(10)); // classic: the password field is sunken
             let dots = "•".repeat(p.chars().count());
             text(dc, &dots, r(30, 90, w - 30, 128), pal().text, DT_LEFT);
             // a blinking caret after the dots
@@ -375,6 +385,7 @@ pub(super) unsafe fn paint_wifi(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
                 let others: Vec<usize> = (0..nets.len()).filter(|&i| !nets[i].connected).collect();
                 if let (Some(&a), Some(&b)) = (others.first(), others.last()) {
                     surface(dc, r(12, rows[a].0, w - 12, rows[b].1), card, sc(14));
+                    i18n::style::bevel_thin(dc, r(12, rows[a].0, w - 12, rows[b].1), false, sc(14)); // classic: a list is a sunken well
                 }
                 for (i, n) in nets.iter().enumerate() {
                     let rc = rs[i].0;
@@ -387,6 +398,7 @@ pub(super) unsafe fn paint_wifi(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
                     let busy = joining.as_deref() == Some(n.ssid.as_str());
                     if n.connected {
                         surface(dc, rc, card, sc(14));
+                        i18n::style::bevel_thin(dc, rc, false, sc(14));
                     } else if others.last() != Some(&i) {
                         fill(dc, RECT { left: rc.left + sc(48), top: rc.bottom - 1, right: rc.right - sc(14), bottom: rc.bottom }, mix(card, pal().text, 0.08), 0);
                     }
@@ -481,6 +493,7 @@ pub(super) unsafe fn paint_wifi(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
             let mr = RECT { left: mx, top: my, right: mx + sc(CTX_W), bottom: my + (full as f32 * (0.4 + 0.6 * t)) as i32 };
             fill(dc, RECT { left: mr.left - 1, top: mr.top + sc(2), right: mr.right + 1, bottom: mr.bottom + sc(4) }, mix(pal().bg, 0, if style().light() { 0.12 } else { 0.5 }), sc(14));
             surface(dc, mr, card, sc(12));
+            i18n::style::frame(dc, mr, sc(12));
             for ((ir, a), (label, what)) in ctx_rects().iter().zip(&items) {
                 if ir.bottom > mr.bottom - sc(4) {
                     break; // still unfolding
@@ -511,7 +524,7 @@ pub(super) unsafe fn paint_menu(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
                 text(dc, title, r(60, 10, w - 14, 32), pal().text, DT_LEFT);
                 SelectObject(dc, f_small);
                 text(dc, sub, r(60, 30, w - 14, 48), pal().dim, DT_LEFT);
-                fill(dc, r(12, MHEAD_H + 4, w - 12, MHEAD_H + 5), pal().line, 0);
+                hairline(dc, r(12, MHEAD_H + 4, w - 12, MHEAD_H + 5));
             }
         });
         let rs = rects(k);
@@ -520,7 +533,7 @@ pub(super) unsafe fn paint_menu(dc: HDC, k: Kind, w: i32, f_txt: HFONT, f_small:
                 let Act::Menu(i) = *a else { continue };
                 let it = &items[i as usize];
                 if it.sep {
-                    fill(dc, RECT { left: rc.left + sc(6), top: rc.top - sc(5), right: rc.right - sc(6), bottom: rc.top - sc(5) + 1 }, pal().line, 0);
+                    hairline(dc, RECT { left: rc.left + sc(6), top: rc.top - sc(5), right: rc.right - sc(6), bottom: rc.top - sc(5) + 1 });
                 }
                 let col = if it.danger { BAD } else { pal().text };
                 // the row stays lit while the pointer is on its ×
@@ -562,6 +575,7 @@ pub(super) unsafe fn paint_start(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
     let hot = |a: Act| over == Some(a);
     let g = |a: Act, rc: RECT, from: u32, to: u32, rad: i32| glow(dc, rc.top * 4096 + rc.left + 1_000_000, hot(a), rc, from, to, rad);
         surface(dc, r(20, 20, w - 20, 56), card, sc(36));
+        i18n::style::bevel(dc, r(20, 20, w - 20, 56), false, sc(36)); // classic: the search field is sunken
         SelectObject(dc, f_glyph);
         text(dc, "\u{E721}", r(28, 20, 56, 56), pal().dim, DT_CENTER);
         SelectObject(dc, f_txt);

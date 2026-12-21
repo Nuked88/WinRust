@@ -5,6 +5,13 @@
 Each item says how far it was checked: **tests** (unit tests), **built** (compiles, never run), **ran** (run by hand on a live system), **e2e** (full install/uninstall on a live system).
 
 ## Done
+### v0.10.0
+- **topbar: Snap Assist** (#78, *clippy; 17 tests of the zone geometry*): while a window is dragged, a 20 px band along the left / right edge gives that half, the top band maximizes and the ends of the bands give quarters, each monitor on its own; a translucent preview in the accent colour shows where the window will land; after a half or quarter snap the other open windows are offered for the free area (the Alt+Tab cards: click or Enter, arrows, Esc). Only when Windows does not snap by itself (Explorer is not the shell, or "Snap windows" is off). The picker has a switch in the bar's settings, Windows. Never run on screen.
+- **Windows 98 / 7 themes** (#101, *clippy*): 3D raised / sunken bevels and etched separators in the bar, its flyouts and popups, WinRust Settings and the shared right-click menu (`style::bevel`, `bevel_thin`, `frame`, `etched`); the other styles draw as before. Not seen on screen; rust-explorer, Win+V, the emoji panel and the island are still flat.
+- **rust-explorer: moving to and from a phone** (#2, *clippy*): Cut then Paste moves (`IFileOperation::MoveItems`, the shell takes a source away only after it has arrived; nothing is deleted by us), a failed or stopped move keeps the cut on the clipboard and says what happened; a drag out of a phone is taken (copy, Shift moves). No phone was at hand.
+- **rust-search: fixed drives that are not NTFS** (*clippy; the walk ran in a harness, 6 tests*): FAT32, exFAT and ReFS volumes are indexed by a folder walk (`walk.rs`) into the same index and kept fresh by a change watcher with a re-walk; cloud and virtual mounts that pose as fixed disks are left out. The service was not run end to end.
+- **topbar: PowerShell tools** (*clippy*): the bar's settings have a PowerShell section whose switch installs rg, fd, bat, eza and zoxide through winget in the background (off by default, turning it off removes nothing). winget was not run.
+- **Win+.** (#65) was already in (`emoji.rs`); the stale "Next" entry is gone.
 ### v0.9.5
 - **common** (*clippy; one test*): `winrust_common::menu`, a right-click menu in the WinRust style for any app: the native popup (keyboard, submenus) with rows drawn in the palette, round corners, glyphs and check marks; the owner is subclassed only while it is open.
 - **Task manager**, **WinRust Settings** (*clippy*): their right-click menus (processes, columns, tray; network adapters, saved Wi-Fi networks) use it.
@@ -133,18 +140,14 @@ emoved.txt`. `purge.exe` lists, `--ask` asks for YES (the bar's right-click menu
 
 ## Next (in order)
 0. **Scripted shell customization** (#39, Windhawk-style): the mod store with command and script mods is in (see above). Next: script functions for the bar, Start panel and file manager; needs a sandbox and a stable API of the shell parts first.
-0. **Phones in rust-explorer, the rest** (#2): browsing a phone and opening its files work (#19, through the shell), and the left pane's right-click menu ejects a drive. Copying to and from a phone is in (#160). Missing: moving (cut pastes a copy), a live test of delete and drag and drop, and a tray icon for safe removal (the bar's menu has it).
-0. **Windows 98 / 7 themes, the rest** (#101): the colours, corners and font are in; the 3D raised / sunken bevels and etched separators are not drawn yet.
-0. **Win+.** (#65): the emoji panel without Explorer (Win+V has our own clipboard history now). A Windows shell feature, so it needs our own panel.
-0. **topbar: Snap Assist** (#78): a bigger drop zone, a drag preview and the Windows 11 suggestions step for window snapping. A pull request is welcome.
+0. **Phones in rust-explorer, the rest** (#2): browsing, opening, copying (#160) and moving (v0.10.0) are in. Missing: a live test of move, delete and drag and drop on a real phone, and a tray icon for safe removal (the bar's menu has it).
+0. **Windows 98 / 7 themes, the rest** (#101): bevels in rust-explorer, Win+V, the emoji panel and the island; a look at the result on screen.
 1. **Test on a clean Windows 11 VM**: install, uninstall, rollback, reboot, for each plugin. Nothing has been checked on another machine yet.
 2. **One undo journal for every plugin**: each change (registry value, service, file) written as "before → after" before it is made; uninstall and rollback replay it backwards. Replaces the hand-written uninstall of each plugin. Needs step 1 first, and a migration for installs made by the current version.
 3. **Registry through the Win32 API** (`RegGetValueW`/`RegSetValueExW`) instead of running `reg.exe` and parsing its output: debloat and rs-shell are done (`common::reg`, `common::svc`), the installer (`src/install/`) still runs `reg.exe` and `sc.exe`.
 4. **Releases**: SHA-256 next to the exe, version in the window, update check.
 5. **Code signing** (removes the SmartScreen warning and part of the antivirus false positives).
-6. **PowerShell profile**: optionally install rg/fd/bat/eza/zoxide through winget (a checkbox in the topbar settings).
 7. **chrome-rs**: a real install once the browser is ready (see `plugins/chrome-rs/ROADMAP.md`).
-9. **Non-NTFS drives** in rust-search (skipped today).
 
 ## Known limitations
 - System components are disabled or bypassed (reversibly), not removed: deleting `taskmgr.exe` or Windows Search outright would break system protection.

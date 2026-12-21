@@ -30,6 +30,14 @@ pub(super) unsafe fn panel(dc: HDC, rc: RECT, base: u32, edge: u32, rad: i32) {
     fill(dc, inset(rc, 1), base, (rad - 2).max(2));
 }
 
+/// A separator across a panel: a hairline, etched in the classic styles (#101).
+pub(super) unsafe fn hairline(dc: HDC, rc: RECT) {
+    if i18n::style::bevels() {
+        return i18n::style::etched(dc, rc.left, rc.top, rc.right - rc.left, true);
+    }
+    fill(dc, rc, pal().line, 0);
+}
+
 pub(super) fn inset(rc: RECT, d: i32) -> RECT {
     RECT { left: rc.left + d, top: rc.top + d, right: rc.right - d, bottom: rc.bottom - d }
 }
@@ -45,6 +53,7 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
     fill(dc, inset(cr, 1), pal().bg, sc(16));
     winrust_common::style::backdrop(dc, inset(cr, 1), sc(100) as f32 / 100.0);
+    i18n::style::frame(dc, cr, sc(16)); // classic: the panel is a raised window
     SetBkMode(dc, TRANSPARENT as i32);
     let (face, gface) = (wide(ui_face()), wide(winrust_common::style::icon_face()));
     let font = |f: &[u16], px: i32, wt: i32| CreateFontW(-sc(px), 0, 0, 0, wt, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());

@@ -39,6 +39,7 @@ mod snip; // which capture hotkey the bar owns (pure: host-tested)
 mod shot;
 mod lang;
 mod settings;
+mod shelltools; // settings: rg, fd, bat, eza, zoxide through winget, opt-in
 mod second; // a bar on every other monitor
 mod workarea; // the strip a monitor's bar reserves: pure geometry, testable on the host
 mod pinmatch; // which pin a window belongs to: pure, testable on the host
@@ -71,6 +72,8 @@ mod clock;
 mod appmenu;
 mod launch;
 mod snap;
+mod snapzone; // Snap Assist geometry: drop zones, their rectangles, what is still free (pure, tested on the host)
+mod snapui; // Snap Assist: the drag preview and the window picker
 use geometry::*;
 pub(crate) use options::*;
 use popups::*;
