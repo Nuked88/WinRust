@@ -675,6 +675,13 @@ pub unsafe fn fit_columns(list: HWND) {
     let rest: i32 = (1..4).map(|k| SendMessageW(list, LVM_GETCOLUMNWIDTH, k, 0) as i32).sum();
     let want = (cr.right - rest).max(sc(200));
     if SendMessageW(list, LVM_GETCOLUMNWIDTH, 0, 0) as i32 != want { SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, want as isize); }
+    // widths set before the window was shown leave the list its old scroll range: a horizontal bar under columns that
+    // fit. Only a width that changes makes it count again (the same one is ignored), so step off it and back.
+    let mut si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE, ..std::mem::zeroed() };
+    if want + rest <= cr.right && GetScrollInfo(list, SB_HORZ, &mut si) != 0 && si.nMax >= cr.right {
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, (want - 1) as isize);
+        SendMessageW(list, LVM_SETCOLUMNWIDTH, 0, want as isize);
+    }
     FITTING.set(false);
 }
 

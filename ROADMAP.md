@@ -5,6 +5,8 @@
 Each item says how far it was checked: **tests** (unit tests), **built** (compiles, never run), **ran** (run by hand on a live system), **e2e** (full install/uninstall on a live system).
 
 ## Done
+### v0.10.2
+- **rust-explorer** (*clippy; v0.10.1 ran: tabs on top, hit tests, the three buttons, maximized*): a new window no longer shows a horizontal scrollbar under columns that fit (the list kept the scroll range of the widths it had before it was shown).
 ### v0.10.1
 - **rust-explorer** (*clippy*): the tabs sit in the title bar, Windows 11 style: the window has no title bar of its own (`ui::frame_calc`), the chrome draws minimize / maximize / close at the right end of the tab row, and the free part of the row moves the window (drag, double click, the window menu). One row of height back for the files.
 ### v0.10.0
