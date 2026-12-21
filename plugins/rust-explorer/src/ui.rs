@@ -4,7 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
-use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, SystemInformation::GetTickCount64}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
+use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, SystemInformation::GetTickCount64}, UI::{HiDpi::GetSystemMetricsForDpi, Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}}};
 
 // The colours come from the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 pub use winrust_common::style::{pal, ui_face};
@@ -33,6 +33,13 @@ const PLUS: i32 = 7;
 const MORE: i32 = 8; // the folder menu
 const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
+const CAP_MIN: i32 = 20; // the window's own minimize / maximize / close, at the right end of the tab row
+const CAP_MAX: i32 = 21;
+const CAP_X: i32 = 22;
+const CAP_W: i32 = 46; // one of them, Windows 11's size
+const CAP_H: i32 = 32;
+const TAB_ROW: i32 = 40; // the tab row is the title bar: its free part moves the window
+const EDGE: i32 = 6; // the strip along the top edge that resizes it
 const TAB: i32 = 100; // + index
 const CLOSE: i32 = 200; // + index
 const CRUMB: i32 = 400; // + index: a part of the path in the address pill
@@ -804,13 +811,15 @@ unsafe fn list_sub_body(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _da
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, caps: [RECT; 3], plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
 
 pub(crate) fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
 fn layout(cw: i32, n: usize) -> Layout {
     let (ty0, ty1) = (sc(8), sc(36));
-    let tw = ((cw - sc(12) * 2 - sc(36)) / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
+    // the tabs stop short of the window's buttons, with a piece of the row left free to drag the window by
+    let caps = [3, 2, 1].map(|i| rc(cw - sc(CAP_W) * i, 0, cw - sc(CAP_W) * (i - 1), sc(CAP_H)));
+    let tw = ((cw - sc(12) - sc(36) - sc(CAP_W) * 3 - sc(32)) / n.max(1) as i32 - sc(4)).clamp(sc(48), sc(220));
     let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
     let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
     let px = tabs.last().map_or(sc(12), |t| t.right + sc(4));
@@ -825,7 +834,7 @@ fn layout(cw: i32, n: usize) -> Layout {
     let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir)));
     let cmds: Vec<RECT> = if cw >= sc(900) && !drives { (4..9).map(btn).collect() } else { vec![] };
     let pill = rc(cmds.last().unwrap_or(&reload).right + sc(8), by0, search.left - sc(8), by1);
-    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
+    Layout { tabs, close, caps, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -839,6 +848,7 @@ pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
 }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
+    for (i, c) in l.caps.iter().enumerate() { if inside(c, x, y) { return CAP_MIN + i as i32; } } // first: they win over a tab squeezed under them
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
     for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus)] {
@@ -1002,6 +1012,18 @@ unsafe fn paint_chrome(hwnd: HWND) {
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
 
+    // the window's own buttons, where Windows' were: the title bar is gone, the tabs sit in its place
+    let (zoomed, down) = (IsZoomed(GetParent(hwnd)) != 0, CAPDOWN.get());
+    let f_cap = font(10, 400, winrust_common::style::icon_face()) as HFONT;
+    SelectObject(dc, f_cap);
+    for (k, r, g) in [(CAP_MIN, l.caps[0], "\u{E921}"), (CAP_MAX, l.caps[1], if zoomed { "\u{E923}" } else { "\u{E922}" }), (CAP_X, l.caps[2], "\u{E8BB}")] {
+        let (t, red) = (hv(k, hot == k && (down == NONE || down == k)), k == CAP_X);
+        if t > 0.01 { fill(dc, r, mix(pal().bg, if red { 0x001C_2BC4 } else if down == k { pal().active } else { pal().hover }, t), 0); }
+        text(dc, g, r, if red { mix(pal().text, 0x00FF_FFFF, t) } else { pal().text }, DT_CENTER);
+    }
+    SelectObject(dc, f_txt);
+    DeleteObject(f_cap);
+
     // toolbar buttons
     SelectObject(dc, f_glyph);
     for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E8FD}" } else { "\u{E80A}" }, true), (MORE, l.more, "\u{E712}", true)] {
@@ -1135,6 +1157,39 @@ pub unsafe fn status_dirty(h: HWND) {
     InvalidateRect(h, &strip, 0);
 }
 
+// ---------- the window frame: no title bar, the tabs sit there ----------
+
+thread_local! { static CAPDOWN: Cell<i32> = const { Cell::new(NONE) }; } // the caption button the mouse went down on
+
+/// WM_NCCALCSIZE of the window: Windows' frame on the left, right and bottom (resizing, the shadow and the rounded
+/// corners stay its own), nothing on top: the title bar's height goes to the tabs (Windows 11 Explorer does the same).
+pub unsafe fn frame_calc(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let r = lp as *mut RECT; // the window's rectangle in, its client area out (the first RECT of NCCALCSIZE_PARAMS when wp != 0)
+    if r.is_null() { return DefWindowProcW(h, WM_NCCALCSIZE, wp, lp); }
+    let top = (*r).top;
+    let res = DefWindowProcW(h, WM_NCCALCSIZE, wp, lp);
+    // maximized, the frame hangs off the screen on every side: keep as much off the top, or the tabs would be cut
+    let dpi = GetDpiForWindow(h);
+    (*r).top = top + if IsZoomed(h) != 0 { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) } else { 0 };
+    res
+}
+
+/// WM_NCHITTEST of the window, for what the chrome lets through: the top edge resizes, the rest of the tab row is the
+/// caption (drag to move or snap, double click to maximize, right click for the window menu).
+pub unsafe fn frame_hit(h: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let res = DefWindowProcW(h, WM_NCHITTEST, wp, lp);
+    if res != HTCLIENT as LRESULT { return res; }
+    let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+    let mut wr: RECT = std::mem::zeroed();
+    GetWindowRect(h, &mut wr);
+    if IsZoomed(h) == 0 && y < wr.top + sc(EDGE) {
+        return (if x < wr.left + sc(16) { HTTOPLEFT } else if x >= wr.right - sc(16) { HTTOPRIGHT } else { HTTOP }) as LRESULT;
+    }
+    let mut p = POINT { x, y };
+    ScreenToClient(h, &mut p);
+    if p.y < sc(TAB_ROW) { HTCAPTION as LRESULT } else { res }
+}
+
 // ---------- chrome window ----------
 
 pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1162,6 +1217,11 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             let l = layout_now();
             let k = hit(&l, x, y);
+            if (CAP_MIN..=CAP_X).contains(&k) {
+                // the window's buttons act on release over the same button, like Windows' own
+                if m == WM_LBUTTONDOWN { CAPDOWN.set(k); SetCapture(h); InvalidateRect(h, ptr::null(), 0); }
+                return 0;
+            }
             if k == NONE {
                 if let Some(i) = crumb_at(x, y) {
                     PRESS.set((CRUMB + i as i32, now()));
@@ -1183,6 +1243,29 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
             PostMessageW(GetParent(h), WM_UI, act, idx);
+        }
+        WM_LBUTTONUP => {
+            let k = CAPDOWN.replace(NONE);
+            if k != NONE {
+                ReleaseCapture();
+                if hit(&layout_now(), x, y) == k {
+                    let top = GetParent(h);
+                    let cmd = match k { CAP_MIN => SC_MINIMIZE, CAP_MAX if IsZoomed(top) != 0 => SC_RESTORE, CAP_MAX => SC_MAXIMIZE, _ => SC_CLOSE };
+                    PostMessageW(top, WM_SYSCOMMAND, cmd as usize, 0);
+                }
+                InvalidateRect(h, ptr::null(), 0);
+            }
+        }
+        WM_CAPTURECHANGED => { if CAPDOWN.replace(NONE) != NONE { InvalidateRect(h, ptr::null(), 0); } }
+        WM_NCHITTEST => {
+            // the strip along the top edge (resize) and the free part of the tab row (move, double click, the window
+            // menu) belong to the window: let them through to it (see frame_hit)
+            let mut p = POINT { x, y };
+            ScreenToClient(h, &mut p);
+            let k = hit(&layout_now(), p.x, p.y);
+            let cap = (CAP_MIN..=CAP_X).contains(&k);
+            if !cap && ((IsZoomed(GetParent(h)) == 0 && p.y < sc(EDGE)) || (k == NONE && p.y < sc(TAB_ROW))) { return HTTRANSPARENT as LRESULT; }
+            return DefWindowProcW(h, m, wp, lp);
         }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {
             // edit got / lost focus: shown only while typing (the path parts otherwise), outline colour

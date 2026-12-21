@@ -13,6 +13,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         let (mut tab, mut edit) = (0 as HWND, 0 as HWND);
         if !desk() {
             ui::dark_title(h);
+            SetWindowPos(h, ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); // the frame without a title bar (ui::frame_calc)
             // the chrome (tabs, toolbar, address pill) is one painted window; the address box is a real edit inside its pill
             tab = CreateWindowExW(0, w("RxChrome").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
             ui::nav_init(CreateWindowExW(0, w("RxNav").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, 0 as _, inst, ptr::null()));

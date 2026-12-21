@@ -1750,6 +1750,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         }
         match m {
             WM_CREATE => on_create(h),
+            WM_NCCALCSIZE if !desk() => ui::frame_calc(h, wp, lp), // no title bar: the tabs sit there
+            WM_NCHITTEST if !desk() => ui::frame_hit(h, wp, lp),
             WM_DPICHANGED => {
                 let old = ui::sc(96) as isize;
                 let dpi = (wp & 0xFFFF) as isize;

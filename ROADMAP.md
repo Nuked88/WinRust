@@ -5,6 +5,8 @@
 Each item says how far it was checked: **tests** (unit tests), **built** (compiles, never run), **ran** (run by hand on a live system), **e2e** (full install/uninstall on a live system).
 
 ## Done
+### v0.10.1
+- **rust-explorer** (*clippy*): the tabs sit in the title bar, Windows 11 style: the window has no title bar of its own (`ui::frame_calc`), the chrome draws minimize / maximize / close at the right end of the tab row, and the free part of the row moves the window (drag, double click, the window menu). One row of height back for the files.
 ### v0.10.0
 - **topbar: Snap Assist** (#78, *clippy; 17 tests of the zone geometry*): while a window is dragged, a 20 px band along the left / right edge gives that half, the top band maximizes and the ends of the bands give quarters, each monitor on its own; a translucent preview in the accent colour shows where the window will land; after a half or quarter snap the other open windows are offered for the free area (the Alt+Tab cards: click or Enter, arrows, Esc). Only when Windows does not snap by itself (Explorer is not the shell, or "Snap windows" is off). The picker has a switch in the bar's settings, Windows. Never run on screen.
 - **Windows 98 / 7 themes** (#101, *clippy*): 3D raised / sunken bevels and etched separators in the bar, its flyouts and popups, WinRust Settings and the shared right-click menu (`style::bevel`, `bevel_thin`, `frame`, `etched`); the other styles draw as before. Not seen on screen; rust-explorer, Win+V, the emoji panel and the island are still flat.
